@@ -102,6 +102,7 @@ for (const ev of ['dragenter', 'dragover']) stage.addEventListener(ev, (e) => { 
 for (const ev of ['dragleave', 'drop']) stage.addEventListener(ev, () => $('#drop').classList.remove('over'));
 stage.addEventListener('drop', (e) => {
   e.preventDefault();
+  if (!$('#busy').hidden) return;
   const f = [...(e.dataTransfer?.files || [])].find((x) => x.type.startsWith('image/'));
   if (f && $('#installCard').hidden) openPhoto(f); // only once the engine is installed
 });
@@ -115,6 +116,7 @@ function busy(on, title, sub) {
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
 async function openPhoto(file) {
+  if (!$('#busy').hidden) return;
   let photo;
   try {
     photo = await decode(file);
@@ -122,6 +124,7 @@ async function openPhoto(file) {
     showFailure(new Error('That file couldn’t be opened as an image.'));
     return;
   }
+  if (img?._blobUrl) URL.revokeObjectURL(img._blobUrl);
   img = photo;
   $('#drop').hidden = true;
   $('#savedMsg').hidden = true;
@@ -151,11 +154,13 @@ async function openPhoto(file) {
     $('#editPanel').hidden = false;
     $('#tipsCard').hidden = true;
     stage.classList.add('has-img');
-    prepareSmall();
-    render();
+    if (prepareSmall()) render();
   } catch (e) {
     note('engine: photo failed', e); // shown on the page by showFailure
+    if (img?._blobUrl) URL.revokeObjectURL(img._blobUrl);
     img = null;
+    small = null;
+    $('#editPanel').hidden = true;
     stage.classList.remove('has-img');
     showFailure(e);
   } finally {
@@ -217,7 +222,7 @@ function decode(file) {
   return new Promise((resolve, reject) => {
     const u = URL.createObjectURL(file);
     const i = new Image();
-    i.onload = () => resolve(i);
+    i.onload = () => { i._blobUrl = u; resolve(i); };
     i.onerror = () => { URL.revokeObjectURL(u); reject(new Error('decode')); };
     i.src = u;
   });
@@ -357,9 +362,12 @@ function sizeCanvases() {
 
 function prepareSmall() {
   const { W, H } = sizeCanvases();
+  if (!W || !H || !img) return false;
   const r = cover(img.naturalWidth, img.naturalHeight, W, H);
-  const w = Math.min(img.naturalWidth, Math.round(r.w)), h = Math.round((w * img.naturalHeight) / img.naturalWidth);
+  const w = Math.max(1, Math.min(img.naturalWidth, Math.round(r.w)));
+  const h = Math.max(1, Math.round((w * img.naturalHeight) / img.naturalWidth));
   small = { w, h, data: scaled(img, w, h) };
+  return true;
 }
 
 let raf = 0;
@@ -368,9 +376,10 @@ function render() {
   raf = requestAnimationFrame(draw);
 }
 function draw() {
-  if (!img) return;
+  if (!img || !small || !small.w || !small.h) return;
   placeClock();
   const { W, H } = sizeCanvases();
+  if (!W || !H) return;
   const r = cover(img.naturalWidth, img.naturalHeight, W, H);
   const bg = bgC.getContext('2d');
   bg.imageSmoothingQuality = 'high';
@@ -389,7 +398,7 @@ function draw() {
   fg.drawImage(tmp, r.x, r.y, r.w, r.h);
 }
 
-new ResizeObserver(() => { if (img) { prepareSmall(); render(); } }).observe(stage);
+new ResizeObserver(() => { if (img && prepareSmall()) render(); }).observe(stage);
 
 /* ---------------- controls ---------------- */
 
@@ -430,7 +439,6 @@ function renderColors() {
   }
   const lab = document.createElement('label');
   lab.className = 'cc-swatch cc-custom'; lab.dataset.id = 'custom'; lab.title = 'Pick your own colour';
-  lab.setAttribute('role', 'radio');
   lab.style.setProperty('--cc', clockCustom);
   const inp = Object.assign(document.createElement('input'), { type: 'color', value: clockCustom });
   inp.setAttribute('aria-label', 'Pick your own colour');
@@ -438,6 +446,20 @@ function renderColors() {
   inp.addEventListener('click', () => { if (clockColor !== 'custom') pick('custom'); });
   lab.append(inp);
   row.append(lab);
+  if (!row._keysBound) {
+    row._keysBound = true;
+    row.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      const items = [...row.querySelectorAll('button, input')];
+      const cur = items.indexOf(document.activeElement);
+      if (cur < 0) return;
+      e.preventDefault();
+      const next = items[(cur + (e.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length];
+      next.focus();
+      const sw = next.closest('.cc-swatch');
+      if (sw && sw.dataset.id !== 'custom') sw.click();
+    });
+  }
   mark();
 }
 $('#depth').addEventListener('input', () => { threshold = Math.min(0.97, Math.max(0.03, 1 - $('#depth').value / 100)); syncOutputs(); render(); });
@@ -455,6 +477,16 @@ for (const b of document.querySelectorAll('#brushSeg button')) {
     clearCursor();
   });
 }
+$('#brushSeg').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const btns = [...document.querySelectorAll('#brushSeg button')];
+  const cur = btns.indexOf(document.activeElement);
+  if (cur < 0) return;
+  e.preventDefault();
+  const next = btns[(cur + (e.key === 'ArrowRight' ? 1 : -1) + btns.length) % btns.length];
+  next.focus();
+  next.click();
+});
 $('#clearEdits').addEventListener('click', () => { if (img) { editsC = blankEdits(); render(); } });
 
 /* ---------------- brush ---------------- */
@@ -498,7 +530,7 @@ function strokeTo(p) {
 function drawCursor(ev) {
   const g = curC.getContext('2d');
   g.clearRect(0, 0, curC.width, curC.height);
-  if (brush === 'off' || !img) return;
+  if (brush === 'off' || !img || !editsC || !$('#busy').hidden) return;
   const p = toEdit(ev);
   const r = ($('#brushSize').value * (devicePixelRatio || 1)) / 2;
   g.lineWidth = 2 * (devicePixelRatio || 1);
@@ -506,15 +538,18 @@ function drawCursor(ev) {
   g.beginPath(); g.arc(p.sx, p.sy, r, 0, Math.PI * 2); g.stroke();
 }
 const clearCursor = () => curC.getContext('2d').clearRect(0, 0, curC.width, curC.height);
+const stopPaint = () => { painting = false; last = null; };
 
 stage.addEventListener('pointerdown', (ev) => {
-  if (brush === 'off' || !img || !$('#busy').hidden) return;
+  if (brush === 'off' || !img || !editsC || !$('#busy').hidden) return;
   painting = true; last = null;
   stage.setPointerCapture(ev.pointerId);
   strokeTo(toEdit(ev));
 });
 stage.addEventListener('pointermove', (ev) => { drawCursor(ev); if (painting) strokeTo(toEdit(ev)); });
-stage.addEventListener('pointerup', () => { painting = false; last = null; });
+stage.addEventListener('pointerup', stopPaint);
+stage.addEventListener('pointercancel', stopPaint);
+window.addEventListener('blur', stopPaint);
 stage.addEventListener('pointerleave', () => { if (!painting) clearCursor(); });
 
 /* ---------------- save ---------------- */
@@ -549,6 +584,7 @@ $('#saveBtn').addEventListener('click', async () => {
     tg.imageSmoothingQuality = 'high';
     tg.drawImage(img, 0, 0, tw, th);
     const thumb = await toBlob(t, 'image/jpeg', 0.82);
+    if (!bgBlob || !fgBlob || !thumb) throw new Error('Could not encode wallpaper layers');
 
     const id = 'wp_' + Date.now().toString(36);
     await putWallpaper({
@@ -565,8 +601,8 @@ $('#saveBtn').addEventListener('click', async () => {
     if (mode) {
       mode.wallpaper = id;            // wallpapers are per mode (Chill / Work)
       // Colour, fade and position stay with this wallpaper (see wallClocks in app.js).
-      const look = { clockColor, clockCustom, clockFade: +$('#clockFade').value, top: +$('#clockTop').value };
-      mode.wallClocks = { ...(mode.wallClocks || {}), [id]: { ...(mode.wallClocks?.[id] || {}), ...look } };
+      const look = { clockColor, clockCustom, clockFade: +$('#clockFade').value };
+      mode.wallClocks = { ...(mode.wallClocks || {}), [id]: { ...(mode.wallClocks?.[id] || {}), ...look, top: +$('#clockTop').value } };
       Object.assign(state.settings, look);
       await store.set({ state });
     }

@@ -27,6 +27,9 @@ import {
 const $ = (s, el = document) => el.querySelector(s);
 const uid = () => Math.random().toString(36).slice(2, 10);
 const ICON_TTL = 1000 * 60 * 60 * 24 * 30; // re-check cached icons monthly
+function safeHttpUrl(u) {
+  try { const p = new URL(String(u || '')); return p.protocol === 'http:' || p.protocol === 'https:' ? p.href : ''; } catch { return ''; }
+}
 
 const DEFAULT_SETTINGS = {
   brandfetchId: '',
@@ -97,10 +100,10 @@ function loadClock(st = state) {
   const p = activeOf(st);
   if (!p) return;
   const id = wallKey(p);
-  const saved = p.wallClocks?.[id];
+  const saved = p.wallClocks && Object.hasOwn(p.wallClocks, id) ? p.wallClocks[id] : null;
   const d = clockDefaults(id);
-  for (const k of CLOCK_KEYS) st.settings[k] = saved && k in saved ? saved[k] : d[k];
-  if (saved && 'showDate' in saved) st.settings.showDate = saved.showDate;
+  for (const k of CLOCK_KEYS) st.settings[k] = saved && Object.hasOwn(saved, k) ? saved[k] : d[k];
+  if (saved && Object.hasOwn(saved, 'showDate')) st.settings.showDate = saved.showDate;
   else delete st.settings.showDate;
 }
 
@@ -156,7 +159,7 @@ function normalize(st) {
   // Which settings sections are open stays in this tab. A new tab starts with them closed.
   delete st.settings.openSections;
   st.modeSettings = st.modeSettings || {};
-  for (const ms of Object.values(st.modeSettings)) delete ms.openSections;
+  for (const ms of Object.values(st.modeSettings)) if (ms && typeof ms === 'object') delete ms.openSections;
   // Older saves kept one clock per mode. That clock stays with the wallpaper it was set on.
   for (const p of st.profiles) {
     if (p.wallClocks) continue;
@@ -293,15 +296,24 @@ const findApp = (id) => profile().apps.find((a) => a.id === id);
 
 let saveTimer = null;
 let selfWrite = false;
+let saveSeq = 0;
+async function flushSave() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const seq = ++saveSeq;
+  selfWrite = true;
+  try {
+    await store.set({ state });
+  } finally {
+    setTimeout(() => { if (seq === saveSeq) selfWrite = false; }, 50);
+  }
+}
 function save() {
   stashClock();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    selfWrite = true;
-    await store.set({ state });
-    setTimeout(() => (selfWrite = false), 50);
-  }, 60);
+  saveTimer = setTimeout(flushSave, 60);
 }
+window.addEventListener('pagehide', () => { if (saveTimer) flushSave(); });
 
 async function loadIcons(apps) {
   const keys = apps.filter((a) => a.icon?.kind === 'data' && !iconCache.has(a.id)).map((a) => 'icon:' + a.id);
@@ -564,6 +576,7 @@ function tileFor(app) {
   img.alt = '';
   img.decoding = 'async';
   img.draggable = false;
+  img.dataset.appIcon = app.id;
   if (app.icon?.kind === 'remote') img.referrerPolicy = 'strict-origin-when-cross-origin';
   img.src = iconSrc(app);
   img.addEventListener('error', () => {
@@ -673,7 +686,7 @@ async function renderDock() {
 }
 
 function refreshTile(app) {
-  dock.querySelectorAll(`.tile[data-id="${app.id}"]`).forEach((old) => old.replaceWith(tileFor(app)));
+  dock.querySelectorAll(`.tile[data-id="${CSS.escape(app.id)}"]`).forEach((old) => old.replaceWith(tileFor(app)));
 }
 
 /* ---------- icon queue (3 at a time) ---------- */
@@ -683,7 +696,7 @@ let running = 0;
 function queueIcon(app, opts = {}) {
   if (inflight.has(app.id)) return;
   inflight.add(app.id);
-  dock.querySelectorAll(`.tile[data-id="${app.id}"]`).forEach((t) => t.classList.add('loading'));
+  dock.querySelectorAll(`.tile[data-id="${CSS.escape(app.id)}"]`).forEach((t) => t.classList.add('loading'));
   queue.push([app, opts]);
   pump();
 }
@@ -777,7 +790,7 @@ document.addEventListener('pointerdown', (e) => {
 function allTiles() { return [...dock.querySelectorAll('.tile')].filter((t) => !t.closest('[inert]')); }
 document.addEventListener('keydown', (e) => {
   if (document.querySelector('dialog[open]') || !$('#menu').hidden || !$('#engineOverlay').hidden) return;
-  if (e.target.matches('input, textarea')) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable="true"], [role="radiogroup"], .widget')) return;
   const open = dock.classList.contains('open');
   if (e.key === 'Escape' && open) { setDrawer(false); $('#drawerBtn')?.focus(); return; }
   if (e.key === 'ArrowUp' && state.settings.barStyle === 'drawer' && !open && dock.contains(document.activeElement)) {
@@ -853,20 +866,24 @@ let menuApp = null;
 dock.addEventListener('contextmenu', (e) => {
   const t = e.target.closest('.tile[data-id]');
   if (!t) return;
+  const app = findApp(t.dataset.id);
+  if (!app) return;
   e.preventDefault();
-  menuApp = findApp(t.dataset.id);
+  menuApp = app;
   const apps = barApps();
   const idx = apps.indexOf(menuApp);
-  menu.querySelector('[data-act="left"]').disabled = idx === 0;
-  menu.querySelector('[data-act="right"]').disabled = idx === apps.length - 1;
+  menu.querySelector('[data-act="left"]').disabled = idx <= 0;
+  menu.querySelector('[data-act="right"]').disabled = idx < 0 || idx === apps.length - 1;
   const other = state.profiles.find((p) => p.id !== state.activeProfile);
-  menu.querySelector('[data-act="swap-mode"]').textContent = `Move to ${other.name}`;
+  const swapBtn = menu.querySelector('[data-act="swap-mode"]');
+  swapBtn.hidden = !other;
+  if (other) swapBtn.textContent = `Move to ${other.name}`;
   menu.hidden = false;
   const { innerWidth: W, innerHeight: H } = window;
   const mw = menu.offsetWidth, mh = menu.offsetHeight;
   menu.style.left = Math.min(e.clientX, W - mw - 8) + 'px';
   menu.style.top = Math.max(8, Math.min(e.clientY - mh, H - mh - 8)) + 'px';
-  menu.querySelector('button:not(:disabled)').focus();
+  menu.querySelector('button:not(:disabled)')?.focus();
   hideTip();
 });
 const closeMenu = () => { menu.hidden = true; };
@@ -888,6 +905,7 @@ menu.addEventListener('click', async (e) => {
       queueIcon(menuApp);
       break;
     case 'left': case 'right': {
+      if (i < 0) break;
       // Swap with the neighbour on the bar (skipping apps tucked in folders).
       const shown = barApps();
       const k = shown.indexOf(menuApp) + (act === 'left' ? -1 : 1);
@@ -895,11 +913,12 @@ menu.addEventListener('click', async (e) => {
       if (j < 0) break;
       [apps[i], apps[j]] = [apps[j], apps[i]];
       save(); await renderDock();
-      dock.querySelector(`.tile[data-id="${menuApp.id}"]`)?.focus();
+      dock.querySelector(`.tile[data-id="${CSS.escape(menuApp.id)}"]`)?.focus();
       break;
     }
     case 'swap-mode': {
       const other = state.profiles.find((p) => p.id !== state.activeProfile);
+      if (!other || i < 0) break;
       apps.splice(i, 1);
       other.apps.push(menuApp);
       save(); renderDock();
@@ -989,14 +1008,16 @@ async function lookup() {
   draft.icon = null;
   if (!draft.nameTouched) { draft.name = prettyName(url); f.name.value = draft.name; }
   setPreview();
-  const page = await scanPage(url);
-  if (seq !== lookupSeq) return;
-  if (!draft.nameTouched && page.name) { draft.name = page.name; f.name.value = page.name; }
-  const res = await resolveIcon(url, { brandfetchId: state.settings.brandfetchId, page, name: draft.name });
-  if (seq !== lookupSeq) return;
-  draft.icon = res;
-  draft.busy = false;
-  setPreview();
+  try {
+    const page = await scanPage(url);
+    if (seq !== lookupSeq) return;
+    if (!draft.nameTouched && page.name) { draft.name = page.name; f.name.value = page.name; }
+    const res = await resolveIcon(url, { brandfetchId: state.settings.brandfetchId, page, name: draft.name });
+    if (seq !== lookupSeq) return;
+    draft.icon = res;
+  } finally {
+    if (seq === lookupSeq) { draft.busy = false; setPreview(); }
+  }
 }
 
 let urlTimer;
@@ -1005,7 +1026,7 @@ f.url.addEventListener('input', () => {
   clearTimeout(urlTimer);
   urlTimer = setTimeout(lookup, 650);
 });
-f.url.addEventListener('blur', () => { clearTimeout(urlTimer); lookup(); });
+f.url.addEventListener('blur', () => { if (!dlg.open) return; clearTimeout(urlTimer); lookup(); });
 f.url.addEventListener('paste', () => { clearTimeout(urlTimer); setTimeout(lookup, 0); });
 f.name.addEventListener('input', () => { draft.nameTouched = true; draft.name = f.name.value.trim(); setPreview(); });
 
@@ -1031,7 +1052,8 @@ $('#iconAutoBtn').addEventListener('click', () => {
   withBusy(() => resolveIcon(url, { brandfetchId: state.settings.brandfetchId, name: draft.name }));
 });
 
-$('#appCancel').addEventListener('click', () => { lookupSeq++; dlg.close(); });
+$('#appCancel').addEventListener('click', () => { dlg.close(); });
+dlg.addEventListener('close', () => { clearTimeout(urlTimer); lookupSeq++; draft.busy = false; });
 f.remove.addEventListener('click', () => { if (draft.app) removeApp(draft.app); dlg.close(); });
 
 $('#appForm').addEventListener('submit', async (e) => {
@@ -1052,7 +1074,7 @@ $('#appForm').addEventListener('submit', async (e) => {
   save();
   dlg.close();
   await renderDock();
-  const tile = track.querySelector(`[data-id="${app.id}"]`);
+  const tile = track.querySelector(`[data-id="${CSS.escape(app.id)}"]`);
   tile?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
 });
 /* ============================ + menu (apps / widgets) ============================ */
@@ -1094,7 +1116,7 @@ function openAddSheet(tab = 'apps') {
   addSheet.showModal();
 }
 function showAddTab(tab) {
-  addSheet.querySelectorAll('#addTabs button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.tab === tab)));
+  addSheet.querySelectorAll('#addTabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
   addSheet.querySelectorAll('.as-pane').forEach((p) => {
     const was = p.hidden;
     p.hidden = p.dataset.pane !== tab;
@@ -1102,6 +1124,16 @@ function showAddTab(tab) {
   });
 }
 addSheet.querySelectorAll('#addTabs button').forEach((b) => b.addEventListener('click', () => showAddTab(b.dataset.tab)));
+$('#addTabs').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const tabs = [...addSheet.querySelectorAll('#addTabs button')];
+  const cur = tabs.indexOf(document.activeElement);
+  if (cur < 0) return;
+  e.preventDefault();
+  const next = tabs[(cur + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+  next.focus();
+  showAddTab(next.dataset.tab);
+});
 $('#addClose').addEventListener('click', () => addSheet.close());
 addSheet.addEventListener('click', (e) => { if (e.target === addSheet) addSheet.close(); }); // click on the backdrop
 addSheet.addEventListener('close', () => { quick.seq++; resetQuick(); });
@@ -1205,14 +1237,16 @@ async function quickLookup() {
   if (!quick.custom) quick.icon = null;
   if (!quick.nameTouched) qName.value = prettyName(url);
   drawQuick();
-  const page = await scanPage(url);
-  if (seq !== quick.seq) return;
-  if (!quick.nameTouched && page.name) qName.value = page.name.slice(0, 28);
-  const icon = quick.custom ? null : await resolveIcon(url, { brandfetchId: state.settings.brandfetchId, page, name: qName.value });
-  if (seq !== quick.seq) return;
-  if (!quick.custom && icon) quick.icon = icon;
-  quick.busy = false;
-  drawQuick();
+  try {
+    const page = await scanPage(url);
+    if (seq !== quick.seq) return;
+    if (!quick.nameTouched && page.name) qName.value = page.name.slice(0, 28);
+    const icon = quick.custom ? null : await resolveIcon(url, { brandfetchId: state.settings.brandfetchId, page, name: qName.value });
+    if (seq !== quick.seq) return;
+    if (!quick.custom && icon) quick.icon = icon;
+  } finally {
+    if (seq === quick.seq) { quick.busy = false; drawQuick(); }
+  }
 }
 let quickTimer;
 qUrl.addEventListener('input', () => {
@@ -1314,28 +1348,34 @@ async function renderPopular({ fan = false } = {}) {
     img.onerror = () => { img.onerror = null; img.parentElement.classList.add('full'); img.src = letterTile(name); };
     if (!popFresh(saved)) queuePopIcon(name, url, host);
     b.addEventListener('click', async () => {
-      if (b.classList.contains('added')) {
-        // Ticked: untick to take it off the bar.
-        const p = profile();
-        p.apps = p.apps.filter((a) => hostOf(a.url) !== host);
-        popAnim(b, false);
-        b.classList.remove('added');
-        b.title = `Add ${name}`;
-        b.setAttribute('aria-pressed', 'false');
+      if (b.dataset.busy) return;
+      b.dataset.busy = '1';
+      try {
+        if (b.classList.contains('added')) {
+          // Ticked: untick to take it off the bar.
+          const p = profile();
+          p.apps = p.apps.filter((a) => hostOf(a.url) !== host);
+          popAnim(b, false);
+          b.classList.remove('added');
+          b.title = `Add ${name}`;
+          b.setAttribute('aria-pressed', 'false');
+          save();
+          await renderDock();
+          return;
+        }
+        const app = { id: uid(), name, url, icon: null };
+        const cached = popIcons[host]?.icon;
+        if (cached) await applyIcon(app, cached);
+        profile().apps.push(app);
+        popAnim(b, true);
+        b.classList.add('added');
+        b.title = `Remove ${name} from your bar`;
+        b.setAttribute('aria-pressed', 'true');
         save();
-        await renderDock();
-        return;
+        await renderDock();          // without a cached icon it's looked up in the background
+      } finally {
+        delete b.dataset.busy;
       }
-      const app = { id: uid(), name, url, icon: null };
-      const cached = popIcons[host]?.icon;
-      if (cached) await applyIcon(app, cached);
-      profile().apps.push(app);
-      popAnim(b, true);
-      b.classList.add('added');
-      b.title = `Remove ${name} from your bar`;
-      b.setAttribute('aria-pressed', 'true');
-      save();
-      await renderDock();          // without a cached icon it's looked up in the background
     });
     grid.append(b);
   }
@@ -1502,7 +1542,7 @@ const SETTINGS = [
       },
       {
         type: 'custom', when: () => searchShown(),
-        render: (el) => { el.innerHTML = '<div class="s-label"><div class="s-title">Search with</div><div class="s-hint">You can also pick it in the search bar</div></div><select class="s-select" id="engineSelect"></select>'; el.querySelector('select').addEventListener('change', (e) => { state.settings.searchEngine = e.target.value; save(); searchUI.refresh(); settingsUI.refresh(); }); },
+        render: (el) => { el.innerHTML = '<div class="s-label"><div class="s-title">Search with</div><div class="s-hint">You can also pick it in the search bar</div></div><select class="s-select" id="engineSelect" aria-label="Search with"></select>'; el.querySelector('select').addEventListener('change', (e) => { state.settings.searchEngine = e.target.value; save(); searchUI.refresh(); settingsUI.refresh(); }); },
         refresh: () => {
           const sel = $('#engineSelect');
           if (!sel.options.length) for (const e of ENGINES) sel.add(new Option(e.name, e.id));
@@ -1719,11 +1759,17 @@ const SETTINGS = [
         type: 'buttons', label: 'Install here', when: () => canUpdateInPlace(),
         hint: () => (updateFolder ? `Updates install into your “${updateFolder}” folder. Update now installs the latest version from GitHub.` : 'Update now installs the latest version from GitHub. The first time, it asks for the folder BetterTab is installed in.'),
         buttons: [
-          { label: 'Update now', kind: 'primary', onClick: async () => {
+          { label: 'Update now', kind: 'primary', onClick: async (btn) => {
+            btn.disabled = true; btn.textContent = 'Checking…';
             try { updateFound = await checkForUpdate({ force: true, ignoreDismissed: true }); } catch { updateFound = null; }
-            if (!updateFound) { updateHint = `You have the latest version (${appVersion})`; settingsUI.refresh(); return; }
-            showUpdate({ again: true });
-            await runUpdate(updateFound, $('#updNote'), null);
+            if (!updateFound) {
+              updateHint = `You have the latest version (${appVersion})`;
+              btn.disabled = false; btn.textContent = 'Update now';
+              settingsUI.refresh();
+              return;
+            }
+            showUpdate({ again: true, forceShow: true });
+            await runUpdate(updateFound, $('#updNote'), btn);
           } },
           { label: 'Forget folder', onClick: async () => { await forgetFolder(); updateFolder = ''; settingsUI.refresh(); } },
         ],
@@ -1803,9 +1849,24 @@ function checkBackup(data) {
     if (!obj(p) || typeof p.id !== 'string' || !p.id || p.id.length > 60) throw new Error('bad mode');
     if (p.apps != null && !Array.isArray(p.apps)) throw new Error('bad apps');
     if (p.widgets != null && !Array.isArray(p.widgets)) throw new Error('bad widgets');
-    p.apps = (p.apps || []).filter((a) => obj(a) && typeof a.id === 'string' && typeof a.url === 'string');
+    p.apps = (p.apps || []).filter((a) => {
+      if (!obj(a) || typeof a.id !== 'string' || !a.id || a.id.length > 60 || typeof a.url !== 'string') return false;
+      if (a.builtin !== 'notes') {
+        const safe = safeHttpUrl(a.url);
+        if (!safe) return false;
+        a.url = safe;
+      }
+      if (a.icon != null) {
+        if (!obj(a.icon)) a.icon = null;
+        else if (a.icon.kind === 'remote') {
+          const safe = safeHttpUrl(a.icon.url);
+          a.icon = safe ? { ...a.icon, url: safe } : null;
+        }
+      }
+      return true;
+    });
     // Unknown widget types are skipped so the rest of the backup still imports.
-    p.widgets = (p.widgets || []).filter((w) => obj(w) && typeof w.id === 'string' && typeof w.type === 'string' && isKnownWidget(w.type));
+    p.widgets = (p.widgets || []).filter((w) => obj(w) && typeof w.id === 'string' && w.id && w.id.length <= 60 && typeof w.type === 'string' && isKnownWidget(w.type));
     if (typeof p.name !== 'string') p.name = p.id;
   }
   if (st.settings != null && !obj(st.settings)) throw new Error('bad settings');
@@ -1855,18 +1916,26 @@ $('#showAdvanced').addEventListener('change', () => {
 });
 
 /* open / close: slides in from the right, slides back out; outside click closes */
+let settingsReturnFocus = null;
 function openSettings() {
   if (sdlg.open) return;
+  settingsReturnFocus = document.activeElement;
   setDrawer(false);
   settingsUI.refresh();
   sdlg.show();
-  requestAnimationFrame(() => requestAnimationFrame(() => sdlg.classList.add('in')));
+  requestAnimationFrame(() => requestAnimationFrame(() => { if (sdlg.open) sdlg.classList.add('in'); }));
 }
 function closeSettings() {
-  if (!sdlg.open || !sdlg.classList.contains('in')) return;
+  if (!sdlg.open) return;
+  const wasInside = sdlg.contains(document.activeElement);
   sdlg.classList.remove('in');
-  const done = () => { if (!sdlg.classList.contains('in')) sdlg.close(); };
-  sdlg.addEventListener('transitionend', done, { once: true });
+  const done = () => {
+    if (!sdlg.classList.contains('in') && sdlg.open) {
+      sdlg.close();
+      if (wasInside) (settingsReturnFocus?.isConnected ? settingsReturnFocus : $('#settingsBtn'))?.focus();
+    }
+  };
+  sdlg.addEventListener('transitionend', (e) => { if (e.target === sdlg) done(); }, { once: true });
   setTimeout(done, 480);
 }
 $('#settingsBtn').addEventListener('click', () => (sdlg.open && sdlg.classList.contains('in') ? closeSettings() : openSettings()));
@@ -1894,8 +1963,10 @@ function renderModeList() {
     const del = document.createElement('button');
     del.type = 'button'; del.className = 'btn sm danger-ghost'; del.textContent = 'Delete';
     del.addEventListener('click', async () => {
+      if (switching) return;
       if (!(await uiConfirm({ title: `Delete “${p.name}”?`, message: `${p.apps.length ? `Its ${p.apps.length} app${p.apps.length === 1 ? '' : 's'} and widgets are` : 'Its widgets are'} deleted too. Your other modes aren’t affected.`, confirmLabel: 'Delete mode', danger: true }))) return;
       if (state.activeProfile === p.id) await switchMode('chill');
+      if (state.activeProfile === p.id) return;
       state.profiles = state.profiles.filter((x) => x !== p);
       delete state.modeSettings?.[p.id];
       await store.remove(p.apps.map((a) => 'icon:' + a.id));
@@ -1970,11 +2041,23 @@ addEventListener('resize', () => applyClockTop());
 const wallBg = $('#wallBg'), wallFg = $('#wallFg');
 let shownWall = null;
 let wallUrls = [];
+let wallSeq = 0;
 
-const loadImg = (el, src) => new Promise((resolve) => {
-  el.onload = () => resolve(); el.onerror = () => resolve();
-  el.src = src;
-});
+function loadImg(el, src) {
+  return new Promise((resolve) => {
+    el._cancelLoad?.();
+    const done = () => {
+      el.removeEventListener('load', done);
+      el.removeEventListener('error', done);
+      if (el._cancelLoad === done) el._cancelLoad = null;
+      resolve();
+    };
+    el._cancelLoad = done;
+    el.addEventListener('load', done);
+    el.addEventListener('error', done);
+    el.src = src;
+  });
+}
 
 // Text that sits right on the wallpaper (date, clock, "Keep watching") turns dark when the
 // picture behind it is light, so it stays readable on a white or pale wallpaper.
@@ -2065,7 +2148,6 @@ function renderClockColors(el) {
   // 6th: your own colour
   const lab = document.createElement('label');
   lab.className = 'cc-swatch cc-custom'; lab.dataset.id = 'custom'; lab.title = 'Pick your own colour';
-  lab.setAttribute('role', 'radio');
   lab.style.setProperty('--cc', st.clockCustom || '#ffb36b');
   const inp = Object.assign(document.createElement('input'), { type: 'color', value: st.clockCustom || '#ffb36b' });
   inp.setAttribute('aria-label', 'Pick your own colour');
@@ -2074,6 +2156,17 @@ function renderClockColors(el) {
   lab.append(inp);
   if (mini) { inp.disabled = true; lab.classList.add('off'); }
   row.append(lab);
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const items = [...row.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
+    const cur = items.indexOf(document.activeElement);
+    if (cur < 0) return;
+    e.preventDefault();
+    const next = items[(cur + (e.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length];
+    next.focus();
+    const sw = next.closest('.cc-swatch');
+    if (sw && sw.dataset.id !== 'custom') pick(sw.dataset.id);
+  });
   mark();
 }
 
@@ -2126,12 +2219,14 @@ function replayClockEntrance() {
 // onShow runs as soon as the new picture starts showing; the promise settles once the blend is done.
 // rise: wallpaper choice only. The clock keeps its old look until the crossfade, then rises in.
 async function applyWallpaper(onShow, { rise = false } = {}) {
+  const seq = ++wallSeq;
   let id = profile().wallpaper || 'builtin';
   let pick = BUILTINS[id] || BUILTINS.builtin, urls = [];
   let rec = null;
   if (!BUILTINS[id]) {
     try {
       const w = await getWallpaper(id);
+      if (seq !== wallSeq) return;
       if (w?.bg) {
         rec = w;
         const bg = URL.createObjectURL(w.bg);
@@ -2141,6 +2236,7 @@ async function applyWallpaper(onShow, { rise = false } = {}) {
       } else { id = 'builtin'; pick = BUILTINS.builtin; }
     } catch { id = 'builtin'; pick = BUILTINS.builtin; }
   }
+  if (seq !== wallSeq) { urls.forEach(URL.revokeObjectURL); return; }
   currentWallRec = rec;
   if (!rise) tuneUnsavedWallClock();
   if (id === shownWall) { urls.forEach(URL.revokeObjectURL); applyClockTop(); onShow?.(); return; }
@@ -2154,6 +2250,7 @@ async function applyWallpaper(onShow, { rise = false } = {}) {
     return g;
   });
   await Promise.all(ghosts.map((g) => g.decode().catch(() => {})));
+  if (seq !== wallSeq) { ghosts.forEach((g) => g.remove()); urls.forEach(URL.revokeObjectURL); return; }
   wallFg.classList.remove('ready');
   const fgSrc = pick.fg || (pick.mask ? pick.bg : null);
   wallFg.style.webkitMaskImage = wallFg.style.maskImage = pick.mask ? `url("${pick.mask}")` : '';
@@ -2161,6 +2258,7 @@ async function applyWallpaper(onShow, { rise = false } = {}) {
     loadImg(wallBg, pick.bg),
     fgSrc ? loadImg(wallFg, fgSrc) : Promise.resolve(),
   ]);
+  if (seq !== wallSeq) { ghosts.forEach((g) => g.remove()); urls.forEach(URL.revokeObjectURL); return; }
   wallFg.classList.toggle('none', !fgSrc);
   if (!rise) {
     readWallBrightness();
@@ -2171,6 +2269,7 @@ async function applyWallpaper(onShow, { rise = false } = {}) {
     showClockFirst(); // first load only: the clock appears now, in its place
   }
   requestAnimationFrame(() => {
+    if (seq !== wallSeq) return;
     if (rise) {
       replayClockEntrance();
       save();
@@ -2181,8 +2280,12 @@ async function applyWallpaper(onShow, { rise = false } = {}) {
   });
   await wait(first ? 0 : 1100);
   ghosts.forEach((g) => g.remove());
-  wallUrls.forEach(URL.revokeObjectURL);
-  wallUrls = urls;
+  if (seq === wallSeq) {
+    wallUrls.forEach(URL.revokeObjectURL);
+    wallUrls = urls;
+  } else {
+    urls.forEach(URL.revokeObjectURL);
+  }
 }
 
 // Keep the clock you set on this picture. The next picture fades in, and its clock rises
@@ -2197,11 +2300,15 @@ function useWallpaper(id) {
 
 /* wallpaper settings */
 let thumbUrls = [];
+let wallGridSeq = 0;
 async function renderWallGrid() {
+  const seq = ++wallGridSeq;
   const grid = $('#wallGrid');
-  thumbUrls.forEach(URL.revokeObjectURL); thumbUrls = [];
+  if (!grid) return;
   let mine = [];
   try { mine = await listWallpapers(); } catch { /* storage unavailable */ }
+  if (seq !== wallGridSeq) return;
+  thumbUrls.forEach(URL.revokeObjectURL); thumbUrls = [];
   const items = [...['dusk', 'glen', 'mist', 'builtin'].map((id) => ({ id, name: BUILTINS[id].name, thumb: BUILTINS[id].thumb })),
     ...mine.map((w) => { const u = URL.createObjectURL(w.thumb); thumbUrls.push(u); return { id: w.id, name: w.name, thumb: u, mine: true, clockFade: w.clockFade }; })];
   grid.innerHTML = '';
@@ -2211,16 +2318,24 @@ async function renderWallGrid() {
     b.className = 'wall-item';
     b.setAttribute('role', 'radio');
     b.setAttribute('aria-checked', String((profile().wallpaper || 'builtin') === it.id));
+    b.setAttribute('aria-label', it.name);
     b.title = it.name;
     const im = document.createElement('img'); im.src = it.thumb; im.alt = '';
     const nm = document.createElement('span'); nm.className = 'wi-name'; nm.textContent = it.name;
     b.append(im, nm);
+    b.addEventListener('click', () => {
+      useWallpaper(it.id);
+      grid.querySelectorAll('.wall-item[role="radio"]').forEach((el) => el.setAttribute('aria-checked', String((profile().wallpaper || 'builtin') === it.id && el === b)));
+    });
     if (it.mine) {
-      const x = document.createElement('span');
+      const slot = document.createElement('div');
+      slot.className = 'wall-slot';
+      const x = document.createElement('button');
+      x.type = 'button';
       x.className = 'wi-x'; x.title = 'Delete';
-      x.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11"><path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>';
-      x.addEventListener('click', async (e) => {
-        e.stopPropagation();
+      x.setAttribute('aria-label', `Delete ${it.name}`);
+      x.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>';
+      x.addEventListener('click', async () => {
         if (!(await uiConfirm({ title: `Delete “${it.name}”?`, message: 'Modes using it switch back to Mountains.', confirmLabel: 'Delete wallpaper', danger: true }))) return;
         await deleteWallpaper(it.id);
         for (const p of state.profiles) if (p.wallpaper === it.id) {
@@ -2232,13 +2347,24 @@ async function renderWallGrid() {
         save(); applyWallpaper();
         renderWallGrid();
       });
-      b.append(x);
+      slot.append(b, x);
+      grid.append(slot);
+    } else {
+      grid.append(b);
     }
-    b.addEventListener('click', () => {
-      useWallpaper(it.id);
-      grid.querySelectorAll('.wall-item').forEach((el) => el.setAttribute('aria-checked', String((profile().wallpaper || 'builtin') === it.id && el === b)));
+  }
+  if (!grid._keysBound) {
+    grid._keysBound = true;
+    grid.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      const radios = [...grid.querySelectorAll('.wall-item[role="radio"]')];
+      const cur = radios.indexOf(document.activeElement);
+      if (cur < 0) return;
+      e.preventDefault();
+      const next = radios[(cur + (e.key === 'ArrowRight' ? 1 : -1) + radios.length) % radios.length];
+      next.focus();
+      next.click();
     });
-    grid.append(b);
   }
   const add = document.createElement('button');
   add.type = 'button';
@@ -2271,16 +2397,19 @@ wallFile.addEventListener('change', async () => {
 // A plain photo wallpaper: no cut-out, so the clock sits in front of it.
 async function photoWallpaper(f) {
   const bmp = await createImageBitmap(f);
-  const fit = async (max, q) => {
-    const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
-    const c = new OffscreenCanvas(Math.round(bmp.width * k), Math.round(bmp.height * k));
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    return c.convertToBlob({ type: 'image/jpeg', quality: q });
-  };
-  const [bg, thumb] = [await fit(3840, 0.9), await fit(360, 0.8)];
-  bmp.close?.();
-  const name = (f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim() || 'My photo').slice(0, 24);
-  return { id: 'wp_' + Math.random().toString(36).slice(2, 10), name, createdAt: Date.now(), kind: 'photo', bg, fg: null, thumb };
+  try {
+    const fit = async (max, q) => {
+      const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * k)), Math.max(1, Math.round(bmp.height * k)));
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      return c.convertToBlob({ type: 'image/jpeg', quality: q });
+    };
+    const [bg, thumb] = [await fit(3840, 0.9), await fit(360, 0.8)];
+    const name = (f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim() || 'My photo').slice(0, 24);
+    return { id: 'wp_' + Math.random().toString(36).slice(2, 10), name, createdAt: Date.now(), kind: 'photo', bg, fg: null, thumb };
+  } finally {
+    bmp.close?.();
+  }
 }
 
 let engineBusy = false;
@@ -2326,22 +2455,33 @@ async function renderEngineRow() {
 
 const engineOverlay = $('#engineOverlay');
 const engineFrame = $('#engineFrame');
+let engineReturnFocus = null;
+let engineCloseTimer = null;
 function openEngine() {
+  clearTimeout(engineCloseTimer);
+  engineCloseTimer = null;
+  engineReturnFocus = document.activeElement;
   closeSettings();
   setDrawer(false);
+  for (const el of document.body.children) if (el !== engineOverlay) el.inert = true;
   engineFrame.src = 'engine.html?overlay=1';
   engineOverlay.hidden = false;
   engineFrame.addEventListener('load', () => engineFrame.focus(), { once: true });
 }
 function closeEngine() {
+  clearTimeout(engineCloseTimer);
+  engineCloseTimer = null;
   if (engineOverlay.hidden) return;
   engineOverlay.hidden = true;
+  for (const el of document.body.children) if (el !== engineOverlay) el.inert = false;
   engineFrame.src = 'about:blank'; // frees the model's memory
+  if (engineReturnFocus?.isConnected) engineReturnFocus.focus();
+  else $('#settingsBtn')?.focus();
 }
 window.addEventListener('message', (e) => {
   if (e.origin !== location.origin || e.source !== engineFrame.contentWindow) return;
   if (e.data?.type === 'bettertab-engine-close') closeEngine();
-  if (e.data?.type === 'bettertab-engine-saved') { applyWallpaper(); setTimeout(closeEngine, 700); }
+  if (e.data?.type === 'bettertab-engine-saved') { applyWallpaper(); engineCloseTimer = setTimeout(closeEngine, 700); }
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !engineOverlay.hidden) closeEngine(); });
 engineOverlay.addEventListener('click', (e) => { if (e.target === engineOverlay) closeEngine(); });
@@ -2352,6 +2492,7 @@ const WX_KEY = 'wx:cache';
 const WX_TTL = 15 * 60 * 1000;
 const wxEl = $('#weather');
 let wxBusy = false;
+let wxQueued = false;
 
 async function weatherCoords() {
   const loc = state.settings.weatherLoc;
@@ -2385,7 +2526,7 @@ async function refreshWeather(force = false) {
   const fits = cached && cached.unit === unit && cached.locKey === locKey;
   if (fits) paintWeather(cached);          // show the last reading straight away
   if (!force && fits && Date.now() - cached.at < WX_TTL) return;
-  if (wxBusy) return;
+  if (wxBusy) { if (force) wxQueued = true; return; }
   wxBusy = true;
   try {
     const c = await weatherCoords();
@@ -2398,6 +2539,7 @@ async function refreshWeather(force = false) {
     if (!fits) wxEl.hidden = true;        // offline: keep whatever we had
   } finally {
     wxBusy = false;
+    if (wxQueued) { wxQueued = false; refreshWeather(true); }
   }
 }
 setInterval(() => refreshWeather(), WX_TTL);
@@ -2410,7 +2552,7 @@ function renderLocationRow(el) {
       <button type="button" class="btn sm ghost" id="useMyLoc">Use my location</button>
     </div>
     <div class="city-search">
-      <input type="text" class="s-input" id="citySearch" placeholder="Search a city" spellcheck="false">
+      <input type="text" class="s-input" id="citySearch" placeholder="Search a city" aria-label="Search a city" spellcheck="false">
       <button type="button" class="btn sm ghost" id="citySearchBtn">Search</button>
     </div>
     <div class="city-results" id="cityResults"></div>`;
@@ -2443,13 +2585,16 @@ function refreshLocationRow() {
   btn.textContent = on ? 'Using my location' : 'Use my location';
   btn.setAttribute('aria-pressed', String(on));
 }
+let citySearchSeq = 0;
 async function runCitySearch() {
+  const seq = ++citySearchSeq;
   const q = $('#citySearch').value.trim();
   const box = $('#cityResults');
   if (q.length < 2) { box.innerHTML = ''; return; }
   box.innerHTML = '<div class="msg">Searching…</div>';
   try {
     const list = await searchCities(q);
+    if (seq !== citySearchSeq) return;
     box.innerHTML = list.length ? '' : '<div class="msg">No places found</div>';
     for (const c of list) {
       const b = document.createElement('button');
@@ -2591,17 +2736,19 @@ function watchCard(svc, rec) {
   const card = document.createElement('a');
   card.className = 'watch-card';
   card.dataset.key = svc.id;
-  card.href = rec.url;
+  const safeUrl = safeHttpUrl(rec.url);
+  if (safeUrl) card.href = safeUrl;
   card.title = `Continue ${rec.title}${episodeLabel(rec) ? ' — ' + episodeLabel(rec) : ''}${rec.episodeTitle ? ': ' + rec.episodeTitle : ''}`;
 
   const thumb = document.createElement('div');
   thumb.className = 'wc-thumb';
   const play = '<svg class="wc-play" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>';
-  if (rec.poster) {
+  const safePoster = safeHttpUrl(rec.poster);
+  if (safePoster) {
     const img = document.createElement('img');
     img.alt = '';
     img.referrerPolicy = 'no-referrer';
-    img.src = rec.poster;
+    img.src = safePoster;
     img.onerror = () => { thumb.innerHTML = play; };
     thumb.append(img);
   } else {
@@ -2762,8 +2909,8 @@ const NOTE_SUB = (inPlace) => (inPlace
   : 'Download it, unzip it over your BetterTab folder, then press ↻ on the extensions page.');
 
 /** The update card: BetterTab's icon, the version change, a progress bar while it installs. */
-async function showUpdate({ again = false } = {}) {
-  if (state.settings.updateCheck === false) return;
+async function showUpdate({ again = false, forceShow = false } = {}) {
+  if (!forceShow && state.settings.updateCheck === false) return;
   const rel = again ? updateFound : await checkForUpdate().catch(() => null);
   if (!rel) return;
   updateFound = rel;
@@ -2803,21 +2950,24 @@ const askForFolder = () => uiConfirm({
 // "Update now" (js/updater.js): writes the new release into the BetterTab folder, then reloads.
 async function runUpdate(rel, note, btn) {
   const sub = note?.querySelector('.upd-sub'), bar = note?.querySelector('.upd-bar');
+  const noteBtn = note?.querySelector('[data-k="go"]');
+  const btns = [...new Set([btn, noteBtn].filter(Boolean))];
   const say = (t, bad = false) => { if (sub) { sub.textContent = t; sub.classList.toggle('upd-err', bad); } else if (bad) uiAlert({ title: 'Couldn’t update', message: t }); };
   const progress = (f) => {
     if (!bar) return;
     bar.hidden = f == null;
     if (f != null) bar.firstElementChild.style.width = `${Math.round(f * 100)}%`;
   };
-  if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
+  for (const b of btns) { b.disabled = true; b.textContent = 'Updating…'; }
   note?.classList.add('busy');
   try {
     await installUpdate(rel, (t, f) => { say(t); progress(f); }, { beforePick: askForFolder });
+    updateFolder = await folderName().catch(() => updateFolder);
     note?.classList.add('done');
   } catch (e) {
     note?.classList.remove('busy');
     progress(null);
-    if (btn) { btn.disabled = false; btn.textContent = 'Update now'; }
+    for (const b of btns) { b.disabled = false; b.textContent = 'Update now'; }
     if (e?.name === 'AbortError') { say(NOTE_SUB(true)); return; } // closed the folder picker
     say(`${e?.message || 'The update didn’t finish.'} You can also use Download.`, true);
   }
@@ -2826,7 +2976,7 @@ async function runUpdate(rel, note, btn) {
 async function sayUpdated() {
   const v = (await store.get(JUST_UPDATED))[JUST_UPDATED];
   if (!v) return;
-  store.remove(JUST_UPDATED);
+  await store.remove(JUST_UPDATED);
   if (v !== appVersion && v !== (await currentVersion())) return; // didn't take (e.g. not reloaded from that folder)
   const el = document.createElement('div');
   el.className = 'upd-note upd-done';
@@ -2906,20 +3056,22 @@ async function boot() {
 function showRecovery(err) {
   note('BetterTab could not start', err);
   if (document.getElementById('btRecover')) return;
-  const box = document.createElement('div');
+  const box = document.createElement('dialog');
   box.id = 'btRecover';
   box.className = 'bt-recover';
-  box.innerHTML = `<div class="bt-recover-card" role="alertdialog" aria-labelledby="btRecoverTitle">
-      <h2 id="btRecoverTitle">BetterTab couldn’t start</h2>
+  box.setAttribute('aria-labelledby', 'btRecoverTitle');
+  box.innerHTML = `<h2 id="btRecoverTitle">BetterTab couldn’t start</h2>
       <p>Your saved setup looks damaged. You can keep a copy of it, then start fresh. Your notes and wallpapers stay.</p>
-      <div class="bt-recover-btns"><button type="button" data-k="save">Save a copy</button><button type="button" class="primary" data-k="fresh">Start fresh</button></div>
-    </div>`;
+      <div class="bt-recover-btns"><button type="button" data-k="save">Save a copy</button><button type="button" class="primary" data-k="fresh">Start fresh</button></div>`;
+  box.addEventListener('cancel', (e) => e.preventDefault());
   box.querySelector('[data-k="save"]').addEventListener('click', async () => {
     const all = await store.getAll().catch(() => ({}));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(all, null, 1)], { type: 'application/json' }));
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(all, null, 1)], { type: 'application/json' }));
+    a.href = url;
     a.download = 'bettertab-damaged-setup.json';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
   });
   box.querySelector('[data-k="fresh"]').addEventListener('click', async () => {
     const old = (await store.get('state').catch(() => ({}))).state;
@@ -2927,6 +3079,8 @@ function showRecovery(err) {
     location.reload();
   });
   document.body.append(box);
+  box.showModal();
+  box.querySelector('.primary')?.focus();
 }
 
 boot().catch(showRecovery);

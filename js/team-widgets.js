@@ -91,7 +91,8 @@ function listShell(body, { icon, onRefresh, onCreate, createLabel }) {
           <span class="tw-main"><span class="tw-top"><b></b></span><span class="tw-meta"><span class="tw-sub"></span></span></span>
           <span class="tw-side"></span></a>`;
         const a = li.querySelector('a');
-        a.href = r.url;
+        const safeUrl = (() => { try { const u = new URL(String(r.url || '')); return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : ''; } catch { return ''; } })();
+        if (safeUrl) a.href = safeUrl;
         a.title = r.title;
         li.querySelector('b').textContent = r.title;
         const sub = [r.ref, r.sub].filter(Boolean).join(' · ');
@@ -123,10 +124,10 @@ function runList(body, w, api, ui, { authKey, load, render }) {
   async function go(force = false) {
     const auth = await getAuth(authKey);
     if (!body.isConnected && !first) return;
-    if (!auth) return ui.message('Not connected yet.', 'Connect', () => api.connect?.());
+    if (!auth) { ui.busy(false); return ui.message('Not connected yet.', 'Connect', () => api.connect?.()); }
     const key = JSON.stringify(d);
     const hit = memo.get(w.id);
-    if (hit && hit.key === key) { render(hit.items, auth, false); if (!force && Date.now() - hit.at < 60000) return; }
+    if (hit && hit.key === key) { render(hit.items, auth, false); if (!force && Date.now() - hit.at < 60000) { ui.busy(false); return; } }
     ui.busy(true);
     try {
       const items = await load(auth, d);
@@ -172,7 +173,8 @@ const glProject = (s, host) => {
   s = String(s || '').trim();
   if (!s) return '';
   try { if (/^https?:/i.test(s)) s = new URL(s).pathname; } catch { /* keep */ }
-  return s.replace(/^\/+|\/+$/g, '').replace(/\/-\/.*$/, '').replace(new RegExp(`^${(host || '').replace(/^https?:\/\//, '')}/`), '');
+  const h = (host || '').replace(/^https?:\/\//, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return s.replace(/^\/+|\/+$/g, '').replace(/\/-\/.*$/, '').replace(h ? new RegExp(`^${h}/`) : /^$/, '');
 };
 
 const GL_VIEWS = [
@@ -294,8 +296,11 @@ export const teamWidgets = {
             throw e;
           }
         },
-        render: (items, _auth, fan) => {
-          if (!items.length && (d.view === 'pipelines') && !glProject(d.project)) return;
+        render: (items, auth, fan) => {
+          if (!items.length && (d.view === 'pipelines') && !glProject(d.project, auth?.host)) {
+            ui.message('Pick a project in Settings to see its pipelines.', 'Settings', () => api.openSettings?.());
+            return;
+          }
           ui.rows(glRows(items, d), { fan, emptyText: {
             review: 'Nothing waiting for your review. 🎉', mine: 'You have no open merge requests.', assigned: 'No merge requests assigned to you.',
             issues: 'No open issues assigned to you.', todos: 'All caught up: no to-dos.', pipelines: 'No pipelines yet.',
@@ -307,6 +312,7 @@ export const teamWidgets = {
       title: 'Connect GitLab',
       render(box, w, { done, close }) {
         getAuth('gitlab:auth').then((auth) => {
+          if (!box.isConnected) return;
           box.innerHTML = `
             <ol class="wcn-steps">
               <li>In GitLab, open <b>Preferences → Access tokens</b> and add a token with the <b>read_api</b> scope.</li>
@@ -411,6 +417,7 @@ export const teamWidgets = {
       title: 'Connect Jira',
       render(box, w, { done, close }) {
         getAuth('jira:auth').then((auth) => {
+          if (!box.isConnected) return;
           box.innerHTML = `
             <ol class="wcn-steps">
               <li>Your Jira address, like <b>your-team.atlassian.net</b>.</li>
@@ -495,9 +502,10 @@ const JIRA_VIEWS = [
   ['reported', 'Reported'], ['watching', 'Watching'], ['jql', 'Custom'],
 ];
 
+const toB64 = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
 async function jira(auth, path) {
   const res = await fetch(auth.site + path, {
-    headers: { Authorization: 'Basic ' + btoa(`${auth.email}:${auth.token}`), Accept: 'application/json', 'X-Atlassian-Token': 'no-check' },
+    headers: { Authorization: 'Basic ' + toB64(`${auth.email}:${auth.token}`), Accept: 'application/json', 'X-Atlassian-Token': 'no-check' },
   });
   if (!res.ok) {
     let msg = `Jira said ${res.status}`;
@@ -518,11 +526,11 @@ function jiraJql(d) {
     reported: 'reporter = currentUser()',
     watching: 'watcher = currentUser()',
     jql: (d.jql || '').trim() || 'assignee = currentUser()',
-  }[view];
+  }[view] || 'assignee = currentUser()';
   // A custom query keeps its own ORDER BY; we add filters in front of it.
   let [where, order] = base.split(/\s+ORDER\s+BY\s+/i);
   const parts = [`(${where})`];
-  const keys = String(d.projects || '').split(/[,\s]+/).map((k) => k.trim().toUpperCase()).filter((k) => /^[A-Z][A-Z0-9_]+$/.test(k));
+  const keys = String(d.projects || '').split(/[,\s]+/).map((k) => k.trim().toUpperCase()).filter((k) => /^[A-Z][A-Z0-9_]*$/.test(k));
   if (keys.length) parts.push(`project in (${keys.join(', ')})`);
   if (d.hideDone !== false) parts.push('statusCategory != Done');
   order = order || { updated: 'updated DESC', priority: 'priority DESC, updated DESC', due: 'duedate ASC, updated DESC' }[d.sort || 'updated'];
@@ -543,7 +551,7 @@ function jiraRows(issues, d, auth) {
   const CAT = { new: ['To do', 'todo'], indeterminate: ['In progress', 'doing'], done: ['Done', 'done'] };
   const order = { new: 0, indeterminate: 1, done: 2 };
   let list = issues;
-  if (d.group) list = [...issues].sort((a, b) => (order[a.fields.status?.statusCategory?.key] ?? 1) - (order[b.fields.status?.statusCategory?.key] ?? 1));
+  if (d.group) list = [...issues].sort((a, b) => (order[a.fields?.status?.statusCategory?.key] ?? 1) - (order[b.fields?.status?.statusCategory?.key] ?? 1));
   return list.map((it) => {
     const f = it.fields || {};
     const cat = f.status?.statusCategory?.key || 'new';

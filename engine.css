@@ -94,6 +94,7 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px;
 .seg { display: flex; padding: 3px; gap: 2px; border-radius: 11px; background: rgba(0,0,0,.28); border: 1px solid var(--stroke); margin-bottom: 12px; }
 .seg button { flex: 1; border: 0; background: none; color: rgba(255,255,255,.72); padding: 7px 6px; border-radius: 8px; font: 600 12.5px Inter, sans-serif; cursor: pointer; }
 .seg button[aria-checked="true"] { background: #fff; color: #0f1d21; }
+.seg button:focus-visible, .btn:focus-visible { outline: 2px solid rgba(255,255,255,.8); outline-offset: 2px; }
 
 .btn { border: 0; cursor: pointer; padding: 9px 16px; border-radius: 10px; font: 600 14px Inter, sans-serif; text-decoration: none; display: inline-block; text-align: center; transition: background .15s, transform .1s; }
 .btn:active { transform: scale(.97); }

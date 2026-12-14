@@ -87,6 +87,15 @@ export function buildSettings(container, sections, ctx) {
         seg.append(btn);
         return [o.value, btn];
       });
+      seg.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        const cur = btns.findIndex(([, btn]) => btn === document.activeElement);
+        if (cur < 0) return;
+        e.preventDefault();
+        const next = btns[(cur + (e.key === 'ArrowRight' ? 1 : -1) + btns.length) % btns.length];
+        next[1].focus();
+        commit(item, b, next[0]);
+      });
       el.append(labelBlock(item), seg);
       refreshers.push(() => { const v = b.get(); btns.forEach(([val, btn]) => btn.setAttribute('aria-checked', String(val === v))); });
       return el;
@@ -105,14 +114,20 @@ export function buildSettings(container, sections, ctx) {
       const out = document.createElement('output');
       const fmt = item.format || ((v) => String(v));
       const paint = () => {
-        input.style.setProperty('--fill', ((input.value - input.min) / (input.max - input.min)) * 100 + '%');
+        const span = Number(input.max) - Number(input.min);
+        const pct = span > 0 ? ((Number(input.value) - Number(input.min)) / span) * 100 : 0;
+        input.style.setProperty('--fill', Math.max(0, Math.min(100, pct)) + '%');
         out.textContent = fmt(+input.value);
       };
       input.addEventListener('input', () => { paint(); b.set(+input.value); item.onChange?.(+input.value); });
       input.addEventListener('change', () => refreshAll());
       el.append(lab, input, out);
       if (item.hint) el.title = text(item.hint);
-      refreshers.push(() => { input.value = b.get(); paint(); });
+      refreshers.push(() => {
+        const raw = b.get();
+        input.value = raw != null && Number.isFinite(Number(raw)) ? raw : item.min;
+        paint();
+      });
       return el;
     },
 
@@ -123,6 +138,7 @@ export function buildSettings(container, sections, ctx) {
       input.type = 'text';
       input.className = 's-input';
       input.placeholder = item.placeholder || '';
+      input.setAttribute('aria-label', item.label);
       input.spellcheck = false;
       const go = () => { const v = input.value.trim(); if (v !== (b.get() || '')) commit(item, b, v); };
       input.addEventListener('change', go);
@@ -138,19 +154,20 @@ export function buildSettings(container, sections, ctx) {
       const box = document.createElement('div');
       box.className = 's-btns';
       for (const spec of item.buttons) {
-        const btn = document.createElement(spec.file ? 'label' : 'button');
-        if (!spec.file) btn.type = 'button';
+        const btn = document.createElement('button');
+        btn.type = 'button';
         btn.className = `btn sm ${spec.kind || 'ghost'}`;
         btn.textContent = spec.label;
         if (spec.file) {
           const f = document.createElement('input');
           f.type = 'file'; f.accept = spec.accept || ''; f.hidden = true;
           f.addEventListener('change', () => { const file = f.files[0]; f.value = ''; if (file) spec.onFile(file); });
-          btn.append(f);
+          btn.addEventListener('click', () => f.click());
+          box.append(btn, f);
         } else {
           btn.addEventListener('click', () => spec.onClick(btn));
+          box.append(btn);
         }
-        box.append(btn);
       }
       el.append(box);
       return el;
@@ -185,6 +202,7 @@ export function buildSettings(container, sections, ctx) {
         head.setAttribute('aria-expanded', String(isOpen));
         el.classList.toggle('open', isOpen);
         body.inert = !isOpen; // closed drop-downs can't be tabbed into
+        if (!isOpen && tipFor && el.contains(tipFor)) hideTip(tipFor);
       });
       el.append(head, body);
       return el;
@@ -221,7 +239,7 @@ export function buildSettings(container, sections, ctx) {
       s.classList.toggle('open', v);
       head.setAttribute('aria-expanded', String(v));
       body.inert = !v;
-      if (v) open.add(sec.id); else open.delete(sec.id);
+      if (v) open.add(sec.id); else { open.delete(sec.id); if (tipFor && s.contains(tipFor)) hideTip(tipFor); }
     };
     setOpen(open.has(sec.id));
     head.addEventListener('click', () => { setOpen(!s.classList.contains('open')); ctx.setOpenSections?.([...open]); });
@@ -230,9 +248,17 @@ export function buildSettings(container, sections, ctx) {
     container.append(s);
   }
 
-  function refreshAll() { refreshers.forEach((fn) => fn()); tidyHints(container); }
+  function refreshAll() {
+    refreshers.forEach((fn) => fn());
+    if (tipFor && (!tipFor.isConnected || tipFor.closest('[hidden], [inert]'))) hideTip(tipFor);
+    tidyHints(container);
+  }
   refreshAll();
   watchHints(container);
+  if (!container._tipScrollBound) {
+    container._tipScrollBound = true;
+    container.addEventListener('scroll', () => { if (tipFor) hideTip(tipFor); }, { passive: true });
+  }
   return { refresh: refreshAll };
 }
 
@@ -274,9 +300,15 @@ function showTip(btn) {
 }
 function hideTip(btn) {
   if (tipFor !== btn || !tip) return;
+  btn.removeAttribute('aria-describedby');
   tip.classList.remove('show'); tipFor = null;
   // out of the top layer once it has faded (unless it was shown again meanwhile)
   setTimeout(() => { if (!tipFor && tip.matches?.(':popover-open')) tip.hidePopover(); }, 200);
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && tipFor) { e.stopPropagation(); hideTip(tipFor); }
+  });
 }
 
 export function tidyHints(root) {
@@ -303,6 +335,9 @@ export function tidyHints(root) {
 }
 /** Re-check the hints whenever the panel's size changes (sections opening, Advanced, window). */
 export function watchHints(root) {
+  root._hintObserver?.disconnect();
   let raf = 0;
-  new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => tidyHints(root)); }).observe(root);
+  const ro = new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => tidyHints(root)); });
+  ro.observe(root);
+  root._hintObserver = ro;
 }

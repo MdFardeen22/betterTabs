@@ -48,7 +48,10 @@ function pomoEnsure(d) {
   if (!d.run) d.run = { phase: 'focus', left: d.focus * 60, running: false };
   return d.run;
 }
-const pomoSkip = new Map(); // widget id -> skip(), for the settings' Skip button
+const pomoSkip = new Map();
+function safeHttpUrl(u) {
+  try { const p = new URL(String(u || '')); return p.protocol === 'http:' || p.protocol === 'https:' ? p.href : ''; } catch { return ''; }
+} // widget id -> skip(), for the settings' Skip button
 const pomoLen = (d, phase) => (phase === 'focus' ? d.focus : phase === 'long' ? d.long : d.short) * 60;
 const phaseName = (p) => (p === 'focus' ? 'Focus' : p === 'long' ? 'Long break' : 'Break');
 
@@ -211,7 +214,8 @@ export const extraWidgets = {
       if (card) new ResizeObserver(shapeRing).observe(card);
 
       function left() {
-        return run.running ? Math.max(0, Math.round((run.endsAt - Date.now()) / 1000)) : run.left;
+        if (!run.running) return Number.isFinite(run.left) ? run.left : pomoLen(d, run.phase);
+        return Number.isFinite(run.endsAt) ? Math.max(0, Math.round((run.endsAt - Date.now()) / 1000)) : 0;
       }
       function paint() {
         const secs = left();
@@ -262,7 +266,7 @@ export const extraWidgets = {
       $('.pm-skip').addEventListener('click', finish);
       pomoSkip.set(w.id, finish);
       const timer = setInterval(() => {
-        if (!body.isConnected) { ring.remove(); return clearInterval(timer); }
+        if (!body.isConnected) { ring.remove(); pomoSkip.delete(w.id); return clearInterval(timer); }
         if (run.running && left() <= 0) finish();
         else paint();
       }, 250);
@@ -410,14 +414,22 @@ export const extraWidgets = {
       text.placeholder = ideas[(w.id.charCodeAt(w.id.length - 1) || 0) % ideas.length];
       text.value = d.text;
       const paintDate = () => { date.textContent = new Date(d.at || Date.now()).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); };
-      let t;
+      let t = null;
+      const flushNote = () => {
+        if (!t) return;
+        clearTimeout(t);
+        t = null;
+        api.save();
+      };
       text.addEventListener('input', () => {
         d.text = text.value;
         d.at = Date.now();
         paintDate();
         clearTimeout(t);
-        t = setTimeout(() => api.save(), 400);
+        t = setTimeout(() => { t = null; api.save(); }, 400);
       });
+      text.addEventListener('blur', flushNote);
+      window.addEventListener('pagehide', flushNote);
       paintDate();
     },
   },
@@ -607,7 +619,7 @@ export const extraWidgets = {
         for (const ev of items) {
           const a = document.createElement('a');
           a.className = 'ev-row';
-          a.href = ev.url || 'https://calendar.google.com/calendar/u/0/r/day';
+          a.href = safeHttpUrl(ev.url) || 'https://calendar.google.com/calendar/u/0/r/day';
           a.target = '_blank';
           a.rel = 'noreferrer';
           const who = ev.who || ev.loc;
@@ -747,7 +759,13 @@ export const extraWidgets = {
         grid.style.setProperty('--cell', cell + 'px');
         grid.style.setProperty('--gap', gap + 'px');
         grid.style.gridTemplateColumns = `repeat(${weeks}, var(--cell))`;
-        grid.innerHTML = shown.map((x) => `<i class="l${Math.min(4, x.level)}" title="${x.date}"></i>`).join('');
+        grid.replaceChildren(...shown.map((x) => {
+          const cellEl = document.createElement('i');
+          const lv = Math.max(0, Math.min(4, Number(x.level) || 0));
+          cellEl.className = `l${lv}`;
+          if (x.date) cellEl.title = String(x.date);
+          return cellEl;
+        }));
       }
       function paint() {
         body.querySelector('.gh-total').textContent = data.total.toLocaleString();
@@ -850,12 +868,12 @@ export const extraWidgets = {
       const empty = body.querySelector('.wx2-empty');
       empty.querySelector('button').addEventListener('click', () => api.openSettings?.());
       const hours = body.querySelector('.wx2-hours'), details = body.querySelector('.wx2-details'), days = body.querySelector('.wx2-days');
-      const unit = () => (api.settings?.().weatherUnit === 'fahrenheit' ? 'fahrenheit' : 'celsius');
+      const unit = () => (api.settings?.()?.weatherUnit === 'fahrenheit' ? 'fahrenheit' : 'celsius');
       const deg = (n) => (n == null ? '–' : `${Math.round(n)}°`);
       const hourLabel = (iso) => fmtClock(new Date(iso), { minutes: false });
       async function place() {
         if (d.place) return d.place;
-        const saved = api.settings?.().weatherLoc;
+        const saved = api.settings?.()?.weatherLoc;
         if (saved && !saved.auto) return saved; // a city picked in Settings → Weather
         const pos = await currentPosition();
         return { ...pos, name: 'My location' };
@@ -867,7 +885,7 @@ export const extraWidgets = {
         const sky = skyOf(fx.code, fx.isDay);
         card?.setAttribute('data-sky', sky);
         body.querySelector('.wx2-name').textContent = name || 'Weather';
-        body.querySelector('.wx2-place svg').style.display = d.place || (api.settings?.().weatherLoc && !api.settings().weatherLoc.auto) ? 'none' : '';
+        body.querySelector('.wx2-place svg').style.display = d.place || (api.settings?.()?.weatherLoc && !api.settings()?.().weatherLoc.auto) ? 'none' : '';
         body.querySelector('.wx2-temp').textContent = deg(fx.temp);
         body.querySelector('.wx2-icon').innerHTML = iconColor(fx.code, fx.isDay);
         body.querySelector('.wx2-cond').textContent = describe(fx.code);
@@ -922,21 +940,23 @@ export const extraWidgets = {
         // the days ahead, with a bar for each day's range (tall and big)
         days.innerHTML = '';
         if (tall || big) {
-          const list = fx.daily.slice(0, 4);
-          const lo = Math.min(...list.map((x) => x.low)), hi = Math.max(...list.map((x) => x.high));
-          const span = Math.max(1, hi - lo);
-          for (const day of list) {
-            const r = document.createElement('div');
-            r.className = 'wx2-day';
-            r.innerHTML = `<span class="wx2-dn"></span><span class="wx2-di">${iconColor(day.code, true)}</span><span class="wx2-dr"></span><span class="wx2-lo"></span><span class="wx2-bar"><i></i></span><span class="wx2-hi"></span>`;
-            r.querySelector('.wx2-dn').textContent = dayName(day.date);
-            r.querySelector('.wx2-dr').textContent = day.rain >= 30 ? `${day.rain}%` : '';
-            r.querySelector('.wx2-lo').textContent = deg(day.low);
-            r.querySelector('.wx2-hi').textContent = deg(day.high);
-            const bar = r.querySelector('.wx2-bar i');
-            bar.style.left = `${((day.low - lo) / span) * 100}%`;
-            bar.style.right = `${((hi - day.high) / span) * 100}%`;
-            days.append(r);
+          const list = fx.daily.slice(0, 4).filter((x) => x.low != null && x.high != null);
+          if (list.length) {
+            const lo = Math.min(...list.map((x) => x.low)), hi = Math.max(...list.map((x) => x.high));
+            const span = Math.max(1, hi - lo);
+            for (const day of list) {
+              const r = document.createElement('div');
+              r.className = 'wx2-day';
+              r.innerHTML = `<span class="wx2-dn"></span><span class="wx2-di">${iconColor(day.code, true)}</span><span class="wx2-dr"></span><span class="wx2-lo"></span><span class="wx2-bar"><i></i></span><span class="wx2-hi"></span>`;
+              r.querySelector('.wx2-dn').textContent = dayName(day.date);
+              r.querySelector('.wx2-dr').textContent = day.rain >= 30 ? `${day.rain}%` : '';
+              r.querySelector('.wx2-lo').textContent = deg(day.low);
+              r.querySelector('.wx2-hi').textContent = deg(day.high);
+              const bar = r.querySelector('.wx2-bar i');
+              bar.style.left = `${((day.low - lo) / span) * 100}%`;
+              bar.style.right = `${((hi - day.high) / span) * 100}%`;
+              days.append(r);
+            }
           }
         }
       }
@@ -993,14 +1013,17 @@ export const extraWidgets = {
           list.className = 'wc-results';
           list.hidden = true;
           let timer;
+          let searchSeq = 0;
           input.addEventListener('input', () => {
             clearTimeout(timer);
+            const seq = ++searchSeq;
             const q = input.value.trim();
             list.innerHTML = '';
             list.hidden = q.length < 2;
             if (q.length < 2) return;
             timer = setTimeout(async () => {
               const found = await searchCities(q).catch(() => []);
+              if (seq !== searchSeq || !list.isConnected) return;
               list.innerHTML = found.length ? '' : '<div class="wc-none">No city found.</div>';
               for (const c of found.slice(0, 5)) {
                 const b = document.createElement('button');

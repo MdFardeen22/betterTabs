@@ -151,8 +151,8 @@
   <dialog class="add-sheet" id="addSheet" aria-label="Add to your new tab">
     <div class="as-head">
       <div class="s-seg as-tabs" id="addTabs" role="tablist">
-        <button type="button" role="tab" data-tab="apps" aria-checked="true">Apps</button>
-        <button type="button" role="tab" data-tab="widgets" aria-checked="false">Widgets</button>
+        <button type="button" role="tab" data-tab="apps" aria-selected="true">Apps</button>
+        <button type="button" role="tab" data-tab="widgets" aria-selected="false">Widgets</button>
       </div>
       <button type="button" class="sp-close" id="addClose" aria-label="Close">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
@@ -194,7 +194,7 @@
   </dialog>
 
   <!-- 3D Wallpaper Engine, opened as an overlay -->
-  <div class="engine-overlay" id="engineOverlay" hidden>
+  <div class="engine-overlay" id="engineOverlay" role="dialog" aria-modal="true" aria-label="3D Wallpaper Engine" hidden>
     <iframe id="engineFrame" title="3D Wallpaper Engine"></iframe>
   </div>
 

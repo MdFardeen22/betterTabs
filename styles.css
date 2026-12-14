@@ -695,12 +695,15 @@ body.night .continue:hover :is(.continue-label, .watch-card) { opacity: 1; }
 
 /* ---------- wallpaper picker ---------- */
 .wall-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+.wall-slot { position: relative; aspect-ratio: 16 / 10; }
+.wall-slot .wall-item { width: 100%; height: 100%; display: block; }
 .wall-item {
   position: relative; aspect-ratio: 16 / 10; border-radius: 11px; overflow: hidden;
   border: 0; padding: 0; cursor: pointer; background: rgba(255,255,255,.06);
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
   transition: box-shadow .35s var(--ease);
 }
+.wall-item:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .wall-item img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .3s var(--ease); }
 .wall-item:hover img { transform: scale(1.05); }
 .wall-item[aria-checked="true"] { box-shadow: 0 0 0 2px #fff; }
@@ -710,12 +713,14 @@ body.night .continue:hover :is(.continue-label, .watch-card) { opacity: 1; }
   background: linear-gradient(transparent, rgba(0,0,0,.6));
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.wall-item .wi-x {
-  position: absolute; top: 5px; right: 5px; width: 22px; height: 22px; border-radius: 50%;
+.wall-slot .wi-x {
+  position: absolute; top: 5px; right: 5px; width: 22px; height: 22px; border-radius: 50%; border: 0; padding: 0; cursor: pointer;
   display: grid; place-items: center; background: rgba(0,0,0,.6); color: #fff;
-  opacity: 0; transition: opacity .15s;
+  opacity: 0; transition: opacity .15s, background .15s;
 }
-.wall-item:hover .wi-x, .wall-item:focus-visible .wi-x { opacity: 1; }
+.wall-slot:hover .wi-x, .wall-slot:focus-within .wi-x { opacity: 1; }
+.wall-slot .wi-x:hover { background: rgba(0,0,0,.85); }
+.wall-slot .wi-x:focus-visible { opacity: 1; outline: 2px solid #fff; outline-offset: 1px; }
 .wall-add {
   display: grid; place-items: center; align-content: center; gap: 4px;
   color: rgba(255,255,255,.8); font-size: 11.5px; font-weight: 600;
@@ -867,8 +872,8 @@ dialog.settings.show-adv .s-custom.adv, dialog.settings.show-adv .s-group.adv, d
   padding: 5px 12px; border-radius: 999px; font: 600 12.5px Inter, system-ui, sans-serif;
   transition: background .2s, color .2s;
 }
-.s-seg button[aria-checked="true"] { background: #fff; color: #0d1214; }
-.s-seg button:not([aria-checked="true"]):hover { color: #fff; }
+.s-seg button[aria-checked="true"], .s-seg button[aria-selected="true"] { background: #fff; color: #0d1214; }
+.s-seg button:not([aria-checked="true"]):not([aria-selected="true"]):hover { color: #fff; }
 
 /* compact one-line slider: label | track | value */
 .s-slider {
@@ -2878,14 +2883,15 @@ body.clock-fade-off:not(.clock-mini) .clock { -webkit-mask-image: none; mask-ima
 /* "Update now": progress and errors show in the notice's own line */
 
 /* ---------- recovery screen (app.js → showRecovery): only if BetterTab can't start ---------- */
-.bt-recover { position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center; padding: 16px; background: rgba(6, 10, 12, .72); }
-.bt-recover-card {
-  width: min(380px, 100%); padding: 22px; border-radius: 22px; color: #fff;
+dialog.bt-recover {
+  width: min(380px, calc(100vw - 32px)); padding: 22px; border-radius: 22px; color: #fff;
   background: rgba(20, 26, 28, .96); border: 1px solid rgba(255,255,255,.12); box-shadow: 0 24px 60px rgba(0,0,0,.5);
   font: 14px/1.5 Inter, system-ui, sans-serif;
 }
-.bt-recover-card h2 { margin: 0 0 8px; font-size: 18px; font-weight: 650; }
-.bt-recover-card p { margin: 0 0 18px; color: rgba(255,255,255,.72); }
+dialog.bt-recover::backdrop { background: rgba(6, 10, 12, .72); backdrop-filter: blur(4px); }
+dialog.bt-recover h2 { margin: 0 0 8px; font-size: 18px; font-weight: 650; }
+dialog.bt-recover p { margin: 0 0 18px; color: rgba(255,255,255,.72); }
 .bt-recover-btns { display: flex; gap: 8px; justify-content: flex-end; }
 .bt-recover-btns button { padding: 8px 14px; border-radius: 999px; border: 0; cursor: pointer; font: 600 13px Inter, system-ui, sans-serif; color: #fff; background: rgba(255,255,255,.12); }
 .bt-recover-btns button.primary { background: #fff; color: #111; }
+.bt-recover-btns button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }

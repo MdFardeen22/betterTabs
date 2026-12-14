@@ -29,6 +29,9 @@ const nameShown = (w) => {
   const t = WIDGET_TYPES[w.type];
   return t?.ownName ? !!w.showName : !!t?.showName;
 };
+function safeHttpUrl(u) {
+  try { const p = new URL(String(u || '')); return p.protocol === 'http:' || p.protocol === 'https:' ? p.href : ''; } catch { return ''; }
+}
 
 export const WIDGET_SIZES = [['2x2', '2×2'], ['2x4', '2×4'], ['4x2', '4×2'], ['4x4', '4×4']];
 const LEGACY_SIZE = { s: '2x2', m: '4x2', l: '4x4', xl: '4x4', '6x4': '4x4' }; // 6×4 is gone: 4×4 is the largest
@@ -149,10 +152,11 @@ export const WIDGET_TYPES = {
         it.done = !it.done;
         api.save();
         li.classList.toggle('done', it.done);
+        li.setAttribute('aria-checked', String(it.done));
         clearTimeout(li.settle);
         li.settle = setTimeout(() => {
           if (it.done && removeDone()) { d.items = items().filter((x) => x !== it); commit(); } else draw();
-        }, it.done ? 320 : 0); // a moment to see the tick, then it sinks
+        }, 280); // a moment to see the tick and let double-clicks cancel before reordering
       }
 
       function draw() {
@@ -200,7 +204,9 @@ export const WIDGET_TYPES = {
             if (!dragId) return;
             e.preventDefault();
             const arr = items();
-            const [moved] = arr.splice(arr.findIndex((x) => x.id === dragId), 1);
+            const from = arr.findIndex((x) => x.id === dragId);
+            if (from < 0) return;
+            const [moved] = arr.splice(from, 1);
             arr.splice(arr.indexOf(it) + (li.classList.contains('drop-below') ? 1 : 0), 0, moved);
             api.save();
           });
@@ -373,23 +379,29 @@ export const WIDGET_TYPES = {
         const here = offsetMin(now, HERE_TZ);
         for (const li of list.children) {
           const tz = li.dataset.tz;
-          const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', second: d.seconds ? '2-digit' : undefined, hour12: h12 }).formatToParts(now);
-          li.querySelector('.wcx-time').textContent = parts.filter((p) => p.type !== 'dayPeriod').map((p) => p.value).join('').trim();
-          li.querySelector('.wcx-ampm').textContent = parts.find((p) => p.type === 'dayPeriod')?.value || '';
-          const hm = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(now);
-          const hour = +hm.find((p) => p.type === 'hour').value, minute = +hm.find((p) => p.type === 'minute').value;
-          li.style.setProperty('--t', String((hour * 60 + minute) / 1440)); // where now sits on the day line
-          li.classList.toggle('off', !!d.workHours && (hour < 9 || hour >= 18));
-          const meta = [gmt(offsetMin(now, tz))];
-          const dd = dayDiff(now, tz);
-          if (d.date) meta.push(now.toLocaleDateString([], { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short' }));
-          if (!li.classList.contains('here') && d.diff !== false) {
-            const m = offsetMin(now, tz) - here;
-            if (m) meta.push(`${m > 0 ? '+' : '−'}${fmtHrs(Math.abs(m))}`);
+          try {
+            const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', second: d.seconds ? '2-digit' : undefined, hour12: h12 }).formatToParts(now);
+            li.querySelector('.wcx-time').textContent = parts.filter((p) => p.type !== 'dayPeriod').map((p) => p.value).join('').trim();
+            li.querySelector('.wcx-ampm').textContent = parts.find((p) => p.type === 'dayPeriod')?.value || '';
+            const hm = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(now);
+            const hour = +hm.find((p) => p.type === 'hour').value, minute = +hm.find((p) => p.type === 'minute').value;
+            li.style.setProperty('--t', String((hour * 60 + minute) / 1440)); // where now sits on the day line
+            li.classList.toggle('off', !!d.workHours && (hour < 9 || hour >= 18));
+            const meta = [gmt(offsetMin(now, tz))];
+            const dd = dayDiff(now, tz);
+            if (d.date) meta.push(now.toLocaleDateString([], { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short' }));
+            if (!li.classList.contains('here') && d.diff !== false) {
+              const m = offsetMin(now, tz) - here;
+              if (m) meta.push(`${m > 0 ? '+' : '−'}${fmtHrs(Math.abs(m))}`);
+            }
+            if (!d.date && dd) meta.push(dd > 0 ? 'Tomorrow' : 'Yesterday');
+            if (d.workHours && (hour < 9 || hour >= 18)) meta.push('Off hours');
+            li.querySelector('.wcx-meta').textContent = meta.join(' · ');
+          } catch {
+            li.querySelector('.wcx-time').textContent = '--:--';
+            li.querySelector('.wcx-ampm').textContent = '';
+            li.querySelector('.wcx-meta').textContent = tz || '';
           }
-          if (!d.date && dd) meta.push(dd > 0 ? 'Tomorrow' : 'Yesterday');
-          if (d.workHours && (hour < 9 || hour >= 18)) meta.push('Off hours');
-          li.querySelector('.wcx-meta').textContent = meta.join(' · ');
         }
       }
 
@@ -487,10 +499,13 @@ export const WIDGET_TYPES = {
             e.preventDefault();
             e.stopPropagation();
             const ids = mine().filter((x) => x !== dragId);
-            ids.splice(ids.indexOf(id) + (a.classList.contains('drop-after') ? 1 : 0), 0, dragId);
-            d.ids = ids;
+            const at = ids.indexOf(id);
+            if (at < 0) return;
+            ids.splice(at + (a.classList.contains('drop-after') ? 1 : 0), 0, dragId);
+            const rest = (d.ids || []).filter((x) => !all().some((ap) => ap.id === x));
+            d.ids = [...rest, ...ids];
             api.save();
-            if (list !== grid) { draw(); pop?.redraw(); }
+            if (list !== grid) { draw(); setTimeout(() => pop?.redraw(), 0); }
           });
           return a;
       }
@@ -625,8 +640,9 @@ export const WIDGET_TYPES = {
         get: () => (w.data.compact ? 'compact' : 'grow'),
         set: (v) => {
           if (v === 'compact') { w.data.compact = true; w.size = '2x2'; return; }
+          const n = (w.data.ids || []).filter((id) => ctx.apps?.all().some((a) => a.id === id)).length;
+          if (ctx.fitFolder && !ctx.fitFolder(n + 1)) return; // grows back to fit them all
           w.data.compact = false;
-          ctx.fitFolder?.((w.data.ids || []).length + 1); // grows back to fit them all
         },
       },
       { label: 'Show folder name', hint: 'Off hides the folder’s title bar', get: () => nameShown(w), set: (v) => { w.showName = v; } },
@@ -682,10 +698,14 @@ WIDGET_TYPES.pinterest = {
       for (const p of shown) {
         const a = document.createElement('a');
         a.className = 'pn-pin';
-        a.href = p.link;
+        const link = safeHttpUrl(p.link);
+        if (link) a.href = link;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
         a.title = p.title || 'Open on Pinterest';
         a.innerHTML = '<img alt="" loading="lazy" referrerpolicy="no-referrer"><span class="pn-cap"><b></b><small></small></span>';
-        a.querySelector('img').src = p.img;
+        const imgUrl = safeHttpUrl(p.img);
+        if (imgUrl) a.querySelector('img').src = imgUrl;
         a.querySelector('img').alt = p.title || '';
         a.querySelector('b').textContent = p.title || '';
         a.querySelector('small').textContent = `${p.source} · ${ago(p.date)}`;
@@ -705,11 +725,16 @@ WIDGET_TYPES.pinterest = {
       api.setCount(pins[0]?.date ? `new ${ago(pins[0].date)}` : '');
     }
 
+    let loadSeq = 0;
     async function load(force = false) {
+      const seq = ++loadSeq;
       let feeds;
       if (d.source === 'account') {
-        if (!(await P.isSignedIn())) return message('Sign in to Pinterest to see new pins from people you follow.', 'Connect Pinterest');
-        try { feeds = await P.accountFeeds({ force }); } catch (e) { return message(e.message || 'Couldn’t reach Pinterest.', 'Settings'); }
+        const signedIn = await P.isSignedIn();
+        if (!body.isConnected || seq !== loadSeq) return;
+        if (!signedIn) return message('Sign in to Pinterest to see new pins from people you follow.', 'Connect Pinterest');
+        try { feeds = await P.accountFeeds({ force }); } catch (e) { if (body.isConnected && seq === loadSeq) message(e.message || 'Couldn’t reach Pinterest.', 'Settings'); return; }
+        if (!body.isConnected || seq !== loadSeq) return;
         if (!feeds.length) return message('You don’t follow anyone on Pinterest yet, so there are no new pins to show.');
       } else {
         feeds = (d.links || []).map(P.toFeed).filter(Boolean);
@@ -717,7 +742,7 @@ WIDGET_TYPES.pinterest = {
       }
       if (!pins.length) box.innerHTML = `<div class="pn-grid loading" style="--cols:3">${'<span class="pn-pin"></span>'.repeat(6)}</div>`;
       const { pins: got, failed } = await P.loadPins(feeds, { max: 24, force });
-      if (!body.isConnected) return;
+      if (!body.isConnected || seq !== loadSeq) return;
       note = failed.length && got.length ? `Couldn’t load ${failed.join(', ')}` : '';
       if (!got.length) return message(failed.length ? 'Couldn’t load those pins. Check the links in settings, or try again later.' : 'No pins yet.', 'Settings');
       pins = got;
@@ -761,7 +786,9 @@ WIDGET_TYPES.pinterest = {
         if (b.dataset.src === (d.source || 'links')) return;
         d.source = b.dataset.src; changed(); redraw();
       }));
-      (acct ? accountEditor : linkEditor)(box.querySelector('.wcn-editor'), w, changed, redraw);
+      const ed = box.querySelector('.wcn-editor');
+      ed.dataset.mode = acct ? 'account' : 'links';
+      (acct ? accountEditor : linkEditor)(ed, w, changed, redraw);
       box.querySelector('.wcn-done').addEventListener('click', close);
       setTimeout(() => box.querySelector('.wcn-editor input')?.focus(), 50);
     },
@@ -830,6 +857,7 @@ async function accountEditor(box, w, changed, redraw) {
   box.className = 'pn-edit';
   box.innerHTML = '<p class="pn-hint">Loading…</p>';
   const auth = await P.getAuth();
+  if (!box.isConnected || box.dataset.mode !== 'account') return;
   box.innerHTML = '';
   if (!P.canSignIn()) {
     box.innerHTML = '<p class="pn-hint">Sign-in works when BetterTab runs as a Chrome extension.</p>';
@@ -838,6 +866,7 @@ async function accountEditor(box, w, changed, redraw) {
   if (auth.token) {
     let n = '';
     try { n = `Following ${(await P.followingFeeds()).length} accounts and boards.`; } catch (e) { n = e.message; }
+    if (!box.isConnected || box.dataset.mode !== 'account') return;
     box.innerHTML = '<p class="pn-hint pn-who"></p><div class="w-actions-inline"></div>';
     box.querySelector('.pn-who').textContent = `Signed in as @${auth.username || 'you'}. ${n}`;
     const acts = box.querySelector('.w-actions-inline');
@@ -1304,7 +1333,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   function build(w) {
-    if (!isKnownWidget(w.type)) return null; // a type this build doesn't know is not drawn
+    if (!w || !isKnownWidget(w.type)) return null; // a type this build doesn't know is not drawn
+    w.data = w.data || {};
     const type = WIDGET_TYPES[w.type];
     const el = document.createElement('section');
     applySize(w);
@@ -1332,10 +1362,12 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   async function remove(w) {
-    const hasData = w.type === 'todo' && w.data.items?.length;
+    const hasData = w.type === 'todo' && w.data?.items?.length;
     if (hasData && !(await uiConfirm({ title: 'Remove this widget?', message: 'Its tasks are removed too.', confirmLabel: 'Remove', danger: true }))) return;
     const list = getList();
-    list.splice(list.indexOf(w), 1);
+    const idx = list.indexOf(w);
+    if (idx < 0) return;
+    list.splice(idx, 1);
     save(); render();
   }
 
@@ -1477,6 +1509,17 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     menu.append(foot);
   }
 
+  function drawEditMore(w, own) {
+    menu.querySelectorAll('.w-menu-more').forEach((el) => el.remove());
+    if (!own.length) return;
+    const sec = Object.assign(document.createElement('div'), { className: 'w-menu-section w-menu-more', textContent: 'More' });
+    if (WIDGET_TYPES[w.type]?.connect) menu.append(sec);
+    for (const it of own) {
+      const row = menuRow(w, it);
+      row.classList.add('w-menu-more');
+      menu.append(row);
+    }
+  }
   function drawEdit(w, type, own) {
     menu.innerHTML = '';
     const head = document.createElement('div');
@@ -1496,8 +1539,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
         redraw: () => { if (menuFor === w) { drawMenu(w); placeMenu(w); } },
       });
     }
-    if (own.length && type.connect) menu.append(Object.assign(document.createElement('div'), { className: 'w-menu-section', textContent: 'More' }));
-    for (const it of own) menu.append(menuRow(w, it));
+    drawEditMore(w, own);
   }
 
   /* ---------- App folder: "Add apps" popup (same look as the settings menu) ---------- */
@@ -1576,7 +1618,15 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     let hintEl = null;
     const commit = (v) => {
       it.set(v); save(); refresh(w);
-      if (it.redraw) return drawMenu(w);
+      if (it.redraw) {
+        if (menuMode === 'edit' && WIDGET_TYPES[w.type]?.connect) {
+          const own = WIDGET_TYPES[w.type].settings?.(w, { apps, openPicker: () => openPicker(w), fitFolder: (n) => fitFolder(w, n) }) || [];
+          drawEditMore(w, own);
+          placeMenu(w);
+          return;
+        }
+        return drawMenu(w);
+      }
       if (hintEl && typeof it.hint === 'function') { hintEl.textContent = it.hint(); hintEl.hidden = !hintEl.textContent; }
     };
     const labelBlock = () => {
@@ -1697,6 +1747,16 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
         });
         seg.append(b);
       }
+      seg.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        const btns = [...seg.querySelectorAll('button')];
+        const i = btns.indexOf(document.activeElement);
+        if (i < 0) return;
+        e.preventDefault();
+        const next = btns[(i + (e.key === 'ArrowRight' ? 1 : -1) + btns.length) % btns.length];
+        next.focus();
+        next.click();
+      });
       if (it.choice.reduce((n, c) => n + c[1].length, 0) > 14) row.classList.add('w-wrap'); // long options go under the label
       row.append(labelBlock(), seg);
       return row;
@@ -1706,7 +1766,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       row.classList.add('w-wrap');
       input.type = 'text';
       input.className = 'w-input';
-      input.maxLength = it.max || 40;
+      input.maxLength = it.max || 240;
       input.value = it.get() || '';
       input.placeholder = it.placeholder || '';
       input.addEventListener('change', () => commit(input.value.trim()));
@@ -1722,8 +1782,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   function render() {
-    const list = getList();
-    for (let i = list.length - 1; i >= 0; i--) if (!isKnownWidget(list[i]?.type)) list.splice(i, 1);
+    const list = getList().filter((w) => w && isKnownWidget(w.type));
     const ids = new Set(list.map((w) => w.id));
     for (const [id, el] of mounted) if (!ids.has(id)) { el.remove(); mounted.delete(id); }
     layer.classList.toggle('grid-mode', gridOn());
@@ -1733,11 +1792,12 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const stacked = list.filter((x) => x.dock !== 'free');
     if (stacked.length) {
       const g = grid();
+      const vw = innerWidth || 1, vh = innerHeight || 1;
       for (const w of stacked) {
         const p = spotFor(g, w) || wantOf(g, w, cellsOf(w)[0]);
         const at = cellPx(g, p);
         w.gx = p.x; w.gy = p.y;
-        w.dock = 'free'; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+        w.dock = 'free'; w.x = at.x / vw; w.y = at.y / vh;
       }
       save();
     }
@@ -1860,8 +1920,17 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       // the click that ends this press shouldn't also press whatever is under the pointer
       const eat = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
       addEventListener('click', eat, true);
-      const dropEat = (ev) => { if (ev.pointerId !== pid) return; removeEventListener('pointerup', dropEat, true); setTimeout(() => removeEventListener('click', eat, true), 0); };
+      const dropEat = (ev) => {
+        if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+        removeEventListener('pointerup', dropEat, true);
+        removeEventListener('pointercancel', dropEat, true);
+        removeEventListener('blur', dropEat);
+        setTimeout(() => removeEventListener('click', eat, true), 0);
+      };
       addEventListener('pointerup', dropEat, true);
+      addEventListener('pointercancel', dropEat, true);
+      addEventListener('blur', dropEat);
+      setTimeout(() => removeEventListener('click', eat, true), 5000);
       startMove(el, w, e, { picked: true });
     }, HOLD);
     addEventListener('pointermove', drift);
@@ -1949,6 +2018,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       removeEventListener('pointerup', up);
       removeEventListener('pointercancel', up);
       removeEventListener('keydown', key, true);
+      removeEventListener('blur', cancel);
       document.body.classList.remove('dragging-widget');
       showZones(false);
       slot.classList.remove('on');
@@ -1958,35 +2028,40 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const finish = () => {
       const from = el.getBoundingClientRect();
       cleanup();
+      const vw = innerWidth || 1, vh = innerHeight || 1;
       if (!snapping) {
         // Free mode: it stays exactly where you let go.
         w.dock = 'free';
-        w.x = from.left / innerWidth;
-        w.y = from.top / innerHeight;
+        w.x = from.left / vw;
+        w.y = from.top / vh;
         w.gx = Math.max(0, Math.round((from.left - g.left) / g.pitch));
         w.gy = Math.max(0, Math.round((from.top - g.top) / g.pitchY));
         save();
       } else if (target) {
         const at = cellPx(g, target);
         w.gx = target.x; w.gy = target.y;
-        w.dock = 'free'; w.x = at.x / innerWidth; w.y = at.y / innerHeight; // where "Move freely" picks up
+        w.dock = 'free'; w.x = at.x / vw; w.y = at.y / vh; // where "Move freely" picks up
         save();
       } else showNoRoom();
       render();
+      settle(el, from);
+    };
+    const cancel = () => {
+      const from = el.getBoundingClientRect();
+      cleanup(); render();
       settle(el, from);
     };
     const up = (ev) => { if (ev.pointerId === pid) finish(); };
     const key = (ev) => {
       if (ev.key !== 'Escape') return;
       ev.preventDefault(); ev.stopPropagation();
-      const from = el.getBoundingClientRect();
-      cleanup(); render();
-      settle(el, from);
+      cancel();
     };
     addEventListener('pointermove', move);
     addEventListener('pointerup', up);
     addEventListener('pointercancel', up);
     addEventListener('keydown', key, true);
+    addEventListener('blur', cancel);
     document.body.classList.add('dragging-widget'); // no text selection while dragging
   }
 
@@ -2015,7 +2090,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     // Other modes: "Move to Work" when there's one, "Move to…" (then pick) when there are several.
     const others = modes?.others() || [];
     const moveItem = others.length === 1
-      ? `<button type="button" role="menuitem" data-act="mode" data-mode="${others[0].id}"></button>`
+      ? '<button type="button" role="menuitem" data-act="mode"></button>'
       : others.length > 1 ? '<button type="button" role="menuitem" data-act="move-to">Move to…</button>' : '';
     // Types with colours (sticky note): a row of swatches first.
     const colors = WIDGET_TYPES[w.type]?.colors;
@@ -2026,7 +2101,11 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       + (canEdit(WIDGET_TYPES[w.type]) ? '<button type="button" role="menuitem" data-act="edit">Settings</button>' : '')
       + '<button type="button" role="menuitem" data-act="settings">Appearance</button>' + moveItem
       + '<hr><button type="button" role="menuitem" data-act="remove" class="danger">Remove widget</button>';
-    if (others.length === 1) ctxMenu.querySelector('[data-act="mode"]').textContent = `Move to ${others[0].name}`;
+    if (others.length === 1) {
+      const mBtn = ctxMenu.querySelector('[data-act="mode"]');
+      mBtn.dataset.mode = others[0].id;
+      mBtn.textContent = `Move to ${others[0].name}`;
+    }
     ctxMenu.hidden = false;
     const mw = ctxMenu.offsetWidth, mh = ctxMenu.offsetHeight;
     ctxMenu.style.left = Math.min(e.clientX, innerWidth - mw - 8) + 'px';
@@ -2041,7 +2120,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     if (act === 'color') {
       // Recolour in place and keep the menu open, so shades can be compared.
       w.data.color = btn.dataset.color;
-      layer.querySelector(`.widget[data-id="${w.id}"]`)?.style.setProperty('--note', w.data.color);
+      layer.querySelector(`.widget[data-id="${CSS.escape(w.id)}"]`)?.style.setProperty('--note', w.data.color);
       ctxMenu.querySelectorAll('[data-act="color"]').forEach((b) => b.setAttribute('aria-checked', String(b === btn)));
       save();
       return;
@@ -2083,9 +2162,12 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const p = fitsAt(g, taken, want.x, want.y, cw, ch) ? want : nearestSpot(g, taken, want.x, want.y, cw, ch);
     if (!p) return showNoRoom(`No space for it in ${name}`);
     const list = getList();
-    list.splice(list.indexOf(w), 1);
+    const idx = list.indexOf(w);
+    if (idx < 0) return;
+    list.splice(idx, 1);
     const at = cellPx(g, p);
-    w.gx = p.x; w.gy = p.y; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+    const vw = innerWidth || 1, vh = innerHeight || 1;
+    w.gx = p.x; w.gy = p.y; w.x = at.x / vw; w.y = at.y / vh;
     target.push(w);
     save(); render();
     if (w.type === 'folder') apps?.changed?.();
@@ -2107,7 +2189,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const p = nearestSpot(g, takenBy(list), Math.max(0, visRight - cw), 0, cw, ch);
     if (!p) return showNoRoom();
     const at = cellPx(g, p);
-    w.gx = p.x; w.gy = p.y; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+    const vw = innerWidth || 1, vh = innerHeight || 1;
+    w.gx = p.x; w.gy = p.y; w.x = at.x / vw; w.y = at.y / vh;
     list.push(w);
     save(); render();
     const el = mounted.get(w.id);
@@ -2129,6 +2212,6 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     return list.every((w) => w.gx == null || w.gy + cellsOf(w)[1] <= Math.max(2, rows));
   }
 
-  return { render, add, fitsAbove, reset: () => { for (const el of mounted.values()) el.remove(); mounted.clear(); render(); } };
+  return { render, add, fitsAbove, reset: () => { closeMenu(); closePicker(); closeCtx(); document.querySelectorAll('.fd-pop').forEach((el) => el.remove()); for (const el of mounted.values()) el.remove(); mounted.clear(); render(); } };
 }
 
