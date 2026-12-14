@@ -609,6 +609,7 @@ function drawerButton() {
 
 function setDrawer(open, { focus = false } = {}) {
   if (open && state.settings.barStyle !== 'drawer') open = false;
+  if (open) clearDockMag();
   dock.classList.toggle('open', open);
   drawerEl.inert = !open;
   $('#drawerBtn')?.setAttribute('aria-expanded', String(open));
@@ -661,6 +662,7 @@ async function renderDock() {
 
   dock.classList.toggle('style-drawer', drawerMode);
   dock.style.setProperty('--count', barCount);
+  clearDockMag();
   track.innerHTML = '';
   if (!apps.length) {
     const e = document.createElement('div');
@@ -734,24 +736,158 @@ async function applyIcon(app, res) {
   save();
 }
 
-/* ---------- carousel scrolling ---------- */
+/* ---------- macOS dock magnification, trackpad gestures, bounce & Option-click ---------- */
+
+const barRow = $('.bar-row', dock);
+let magRaf = 0;
+let magX = null;
+let magRest = null;
+let magScroll0 = 0;
+let tipTile = null;
+function applyDockMag() {
+  magRaf = 0;
+  if (magX == null || reducedMotion() || dock.classList.contains('open') || dragId || !$('#menu').hidden) return;
+  if (!magRest) {
+    const tiles = [...barRow.querySelectorAll('.tile')];
+    if (!tiles.length) return;
+    dock.classList.add('mag-measure');
+    tiles.forEach((t) => { t.style.removeProperty('--mag'); t.style.removeProperty('--mag-extra'); });
+    dock.style.removeProperty('--mag-total');
+    dock.style.removeProperty('--mag-fixed');
+    magScroll0 = track.scrollLeft;
+    magRest = tiles.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, cx: r.left + r.width / 2, w: r.width || 54, inTrack: track.contains(el) };
+    });
+    dock.classList.remove('mag-measure');
+  }
+  const scrollDx = track.scrollLeft - magScroll0;
+  const tileW = magRest[0]?.w || 54;
+  const radius = tileW * 2.55;
+  dock.classList.add('magnifying');
+  let trackTotal = 0;
+  let fixedTotal = 0;
+  for (const item of magRest) {
+    const cx = item.cx - (item.inTrack ? scrollDx : 0);
+    const dx = Math.abs(cx - magX);
+    if (dx < radius) {
+      const k = dx / radius;
+      const w = 0.5 * (1 + Math.cos(Math.PI * k));
+      const extra = item.w * 0.46 * w;
+      if (item.inTrack) trackTotal += extra;
+      else fixedTotal += extra;
+      item.el.style.setProperty('--mag', w.toFixed(3));
+      item.el.style.setProperty('--mag-extra', extra.toFixed(1) + 'px');
+      item.el.style.zIndex = String(Math.round(w * 10) + 1);
+    } else {
+      item.el.style.setProperty('--mag', '0');
+      item.el.style.setProperty('--mag-extra', '0px');
+      item.el.style.zIndex = '';
+    }
+  }
+  dock.style.setProperty('--mag-total', trackTotal.toFixed(1) + 'px');
+  dock.style.setProperty('--mag-fixed', fixedTotal.toFixed(1) + 'px');
+  if (tipTile && tip.classList.contains('show')) showTip(tipTile);
+}
+function clearDockMag() {
+  magX = null;
+  magRest = null;
+  cancelAnimationFrame(magRaf);
+  magRaf = 0;
+  dock.classList.remove('magnifying');
+  dock.style.removeProperty('--mag-total');
+  dock.style.removeProperty('--mag-fixed');
+  barRow.querySelectorAll('.tile').forEach((t) => {
+    t.style.removeProperty('--mag');
+    t.style.removeProperty('--mag-extra');
+    t.style.zIndex = '';
+  });
+}
+barRow.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse' || reducedMotion() || dock.classList.contains('open') || dragId || !$('#menu').hidden) return;
+  magX = e.clientX;
+  if (!magRaf) magRaf = requestAnimationFrame(applyDockMag);
+});
+barRow.addEventListener('pointerleave', clearDockMag);
+window.addEventListener('blur', clearDockMag);
+
+function bounceTile(tile) {
+  if (reducedMotion()) return;
+  const img = tile.querySelector('img') || tile;
+  img.animate([
+    { transform: 'translateY(0)' },
+    { transform: 'translateY(-14px)' },
+    { transform: 'translateY(0)' },
+    { transform: 'translateY(-5px)' },
+    { transform: 'translateY(0)' },
+  ], { duration: 480, easing: 'cubic-bezier(.3, 1.2, .4, 1)' });
+}
+dock.addEventListener('click', (e) => {
+  const t = e.target.closest('.tile[data-id]');
+  if (!t) return;
+  const app = findApp(t.dataset.id);
+  if (!app) return;
+  if (e.altKey) {
+    e.preventDefault();
+    clearDockMag();
+    openEditor(app);
+    return;
+  }
+  if (state.settings.appsNewTab || e.metaKey || e.ctrlKey || app.builtin === 'notes') bounceTile(t);
+});
+
+/* ---------- carousel scrolling & trackpad swipe ---------- */
 
 function updateArrows() {
   const max = track.scrollWidth - track.clientWidth;
   dock.classList.toggle('overflow-l', track.scrollLeft > 4);
   dock.classList.toggle('overflow-r', track.scrollLeft < max - 4);
 }
-track.addEventListener('scroll', updateArrows, { passive: true });
-window.addEventListener('resize', () => { updateArrows(); hideTip(); });
+track.addEventListener('scroll', () => { updateArrows(); if (magX != null && !magRaf) magRaf = requestAnimationFrame(applyDockMag); }, { passive: true });
+window.addEventListener('resize', () => { updateArrows(); clearDockMag(); hideTip(); });
 const page = () => Math.max(track.clientWidth * 0.8, 120);
-$('#arrowL').addEventListener('click', () => track.scrollBy({ left: -page() }));
-$('#arrowR').addEventListener('click', () => track.scrollBy({ left: page() }));
-track.addEventListener('wheel', (e) => {
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && track.scrollWidth > track.clientWidth) {
+$('#arrowL').addEventListener('click', () => track.scrollBy({ left: -page(), behavior: 'smooth' }));
+$('#arrowR').addEventListener('click', () => track.scrollBy({ left: page(), behavior: 'smooth' }));
+
+let swipeLock = 0;
+dock.addEventListener('wheel', (e) => {
+  if (state.settings.barStyle === 'drawer' && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    const now = Date.now();
+    if (now > swipeLock) {
+      if (!dock.classList.contains('open') && e.deltaY > 24 && profile().apps.length) {
+        e.preventDefault();
+        swipeLock = now + 380;
+        setDrawer(true);
+        return;
+      }
+      if (dock.classList.contains('open') && e.deltaY < -24 && drawerGrid.scrollTop <= 0) {
+        e.preventDefault();
+        swipeLock = now + 380;
+        setDrawer(false);
+        return;
+      }
+    }
+  }
+  if (track.contains(e.target) && Math.abs(e.deltaY) > Math.abs(e.deltaX) && track.scrollWidth > track.clientWidth) {
     e.preventDefault();
-    track.scrollBy({ left: e.deltaY, behavior: 'auto' });
+    track.scrollLeft += e.deltaY;
   }
 }, { passive: false });
+
+// Touch/trackpad pointer swipe up/down on the dock in Drawer mode
+let swipeStartY = null;
+dock.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'touch' || state.settings.barStyle !== 'drawer') return;
+  swipeStartY = e.clientY;
+}, { passive: true });
+dock.addEventListener('pointerup', (e) => {
+  if (swipeStartY == null) return;
+  const dy = e.clientY - swipeStartY;
+  swipeStartY = null;
+  if (dy < -28 && !dock.classList.contains('open') && profile().apps.length) setDrawer(true);
+  else if (dy > 28 && dock.classList.contains('open') && drawerGrid.scrollTop <= 0) setDrawer(false);
+}, { passive: true });
+dock.addEventListener('pointercancel', () => { swipeStartY = null; });
 
 /* ---------- name tooltip ---------- */
 
@@ -759,17 +895,18 @@ function showTip(tile) {
   const app = findApp(tile.dataset.id);
   const label = app ? app.name : tile.getAttribute('aria-label');
   if (!label) return;
+  tipTile = tile;
   tip.textContent = label;
   const r = tile.getBoundingClientRect();
   const wrap = tip.parentElement.getBoundingClientRect();
-  const bar = dock.getBoundingClientRect();
   tip.style.left = (r.left + r.width / 2 - wrap.left) + 'px';
-  tip.style.bottom = (wrap.bottom - bar.top + 12) + 'px';
+  tip.style.bottom = (wrap.bottom - r.top + 10) + 'px';
   tip.classList.add('show');
 }
-const hideTip = () => tip.classList.remove('show');
+const hideTip = () => { tipTile = null; tip.classList.remove('show'); };
 const barTile = (el) => { const t = el.closest?.('.tile'); return t && !t.closest('.drawer') && !dock.classList.contains('open') ? t : null; };
 dock.addEventListener('pointerover', (e) => { const t = barTile(e.target); if (t) showTip(t); else if (e.target.closest('.drawer')) hideTip(); });
+dock.addEventListener('pointermove', (e) => { const t = barTile(e.target); if (t && tip.classList.contains('show')) showTip(t); });
 dock.addEventListener('pointerout', (e) => { if (!e.relatedTarget || !dock.contains(e.relatedTarget.closest?.('.tile'))) hideTip(); });
 dock.addEventListener('focusin', (e) => {
   const t = e.target.closest('.tile');
@@ -803,7 +940,8 @@ document.addEventListener('keydown', (e) => {
     const step = e.key === 'ArrowRight' ? 1 : -1;
     const next = i < 0 ? (step > 0 ? 0 : tiles.length - 1) : Math.min(tiles.length - 1, Math.max(0, i + step));
     tiles[next]?.focus();
-  } else if (e.key === 'Delete' && i >= 0 && tiles[i].dataset.id) {
+  } else if ((e.key === 'Delete' || e.key === 'Backspace' || e.key.toLowerCase() === 'e') && i >= 0 && tiles[i].dataset.id) {
+    e.preventDefault();
     openEditor(findApp(tiles[i].dataset.id));
   }
 });
@@ -815,6 +953,7 @@ const clearDropMarks = () => dock.querySelectorAll('.drop-before,.drop-after').f
 dock.addEventListener('dragstart', (e) => {
   const t = e.target.closest('.tile[data-id]');
   if (!t) return;
+  clearDockMag();
   dragId = t.dataset.id;
   t.classList.add('dragging');
   e.dataTransfer.effectAllowed = 'move';
@@ -869,6 +1008,7 @@ dock.addEventListener('contextmenu', (e) => {
   const app = findApp(t.dataset.id);
   if (!app) return;
   e.preventDefault();
+  clearDockMag();
   menuApp = app;
   const apps = barApps();
   const idx = apps.indexOf(menuApp);
@@ -889,6 +1029,14 @@ dock.addEventListener('contextmenu', (e) => {
 const closeMenu = () => { menu.hidden = true; };
 document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !menu.contains(e.target)) closeMenu(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.hidden) closeMenu(); });
+menu.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const items = [...menu.querySelectorAll('button:not(:disabled):not([hidden])')];
+  const cur = items.indexOf(document.activeElement);
+  if (cur < 0) return;
+  e.preventDefault();
+  items[(cur + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+});
 window.addEventListener('blur', closeMenu);
 menu.addEventListener('click', async (e) => {
   const act = e.target.closest('button')?.dataset.act;
@@ -934,7 +1082,9 @@ async function removeApp(app) {
   iconCache.delete(app.id);
   await store.remove('icon:' + app.id);
   save();
-  renderDock();
+  await renderDock();
+  if (addSheet.open) { renderMyShortcuts(); renderPopular(); }
+  if (sdlg.open) settingsUI.refresh();
 }
 
 /* ============================ add / edit dialog ============================ */
@@ -976,25 +1126,41 @@ function showError(msg) {
 }
 
 function openEditor(app = null) {
+  const isNotes = app?.builtin === 'notes';
   draft = {
     app,
-    url: app?.url || '',
+    url: isNotes ? NOTES_URL : (app?.url || ''),
     name: app?.name || '',
     nameTouched: !!app,
-    icon: app ? (app.icon?.kind === 'remote' ? { ...app.icon } : app.icon ? { ...app.icon, dataUrl: iconCache.get(app.id) } : null) : null,
+    icon: app
+      ? (isNotes && app.icon?.kind !== 'data'
+        ? { kind: 'builtin', source: 'custom', dataUrl: NOTES_ICON }
+        : app.icon?.kind === 'remote' ? { ...app.icon } : app.icon ? { ...app.icon, dataUrl: iconCache.get(app.id) } : null)
+      : null,
     busy: false,
   };
-  f.title.textContent = app ? 'Edit app' : 'Add an app';
+  f.title.textContent = app ? 'Edit shortcut' : 'Add a shortcut';
   f.save.textContent = app ? 'Save' : 'Add';
   f.remove.hidden = !app;
-  f.url.value = draft.url;
+  f.url.disabled = isNotes;
+  f.url.required = !isNotes;
+  f.url.value = isNotes ? 'Built-in Notes' : draft.url;
   f.name.value = draft.name;
   f.iconUrl.value = '';
   f.opts.open = false;
+  $('#iconAutoBtn').hidden = isNotes;
   showError('');
   setPreview();
   dlg.showModal();
   (app ? f.name : f.url).focus();
+  if (app?.icon?.kind === 'data' && !iconCache.has(app.id)) {
+    loadIcons([app]).then(() => {
+      if (dlg.open && draft?.app === app && iconCache.has(app.id)) {
+        draft.icon = { ...app.icon, dataUrl: iconCache.get(app.id) };
+        setPreview();
+      }
+    });
+  }
 }
 
 async function lookup() {
@@ -1058,14 +1224,21 @@ f.remove.addEventListener('click', () => { if (draft.app) removeApp(draft.app); 
 
 $('#appForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  let url;
-  try { url = normalizeUrl(f.url.value); } catch (err) { showError(err.message); return; }
+  const isNotes = draft.app?.builtin === 'notes';
+  let url = NOTES_URL;
+  if (!isNotes) {
+    try { url = normalizeUrl(f.url.value); } catch (err) { showError(err.message); return; }
+  }
   if (draft.busy) return;
-  const name = (f.name.value.trim() || draft.name || prettyName(url)).slice(0, 28);
+  const name = (f.name.value.trim() || draft.name || (isNotes ? 'Notes' : prettyName(url))).slice(0, 28);
   const app = draft.app || { id: uid() };
   app.name = name;
   app.url = url;
-  if (draft.icon && (draft.icon.kind === 'remote' || draft.icon.dataUrl)) {
+  if (isNotes && draft.icon?.kind === 'builtin') {
+    app.icon = { kind: 'builtin', source: 'custom' };
+    iconCache.delete(app.id);
+    await store.remove('icon:' + app.id);
+  } else if (draft.icon && (draft.icon.kind === 'remote' || draft.icon.dataUrl)) {
     await applyIcon(app, draft.icon);
   } else {
     app.icon = null; // found in the background after saving
@@ -1074,6 +1247,8 @@ $('#appForm').addEventListener('submit', async (e) => {
   save();
   dlg.close();
   await renderDock();
+  if (addSheet.open) { renderMyShortcuts(); renderPopular(); }
+  if (sdlg.open) settingsUI.refresh();
   const tile = track.querySelector(`[data-id="${CSS.escape(app.id)}"]`);
   tile?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
 });
@@ -1111,9 +1286,47 @@ function openAddSheet(tab = 'apps') {
   closeSettings();
   popSet = state.activeProfile === 'work' ? 'work' : 'chill';
   showAddTab(tab);
+  renderMyShortcuts();
   renderPopular();
   renderWidgetCards();
   addSheet.showModal();
+}
+
+const EDIT_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const DEL_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>';
+function renderMyShortcuts() {
+  const wrap = $('#asMine'), list = $('#asMineList');
+  if (!wrap || !list) return;
+  const apps = profile().apps;
+  wrap.hidden = !apps.length;
+  if (!apps.length) { list.innerHTML = ''; return; }
+  list.replaceChildren(...apps.map((app) => {
+    const slot = document.createElement('div');
+    slot.className = 'as-mine-slot';
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'as-mine-edit';
+    edit.title = `Edit ${app.name}`;
+    edit.setAttribute('aria-label', `Edit ${app.name}`);
+    const img = document.createElement('img');
+    img.alt = '';
+    img.dataset.appIcon = app.id;
+    img.src = iconSrc(app);
+    const nm = document.createElement('span');
+    nm.textContent = app.name;
+    edit.append(img, nm);
+    edit.insertAdjacentHTML('beforeend', EDIT_ICO);
+    edit.addEventListener('click', () => openEditor(app));
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'as-mine-del';
+    del.title = `Remove ${app.name}`;
+    del.setAttribute('aria-label', `Remove ${app.name}`);
+    del.innerHTML = DEL_ICO;
+    del.addEventListener('click', () => removeApp(app));
+    slot.append(edit, del);
+    return slot;
+  }));
 }
 function showAddTab(tab) {
   addSheet.querySelectorAll('#addTabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
@@ -1307,6 +1520,7 @@ $('#asAdd').addEventListener('submit', async (e) => {
   resetQuick();
   drawQuick(`${app.name} added`);
   qNote.classList.remove('error');
+  renderMyShortcuts();
   renderPopular();
   await renderDock();
 });
@@ -1361,6 +1575,7 @@ async function renderPopular({ fan = false } = {}) {
           b.setAttribute('aria-pressed', 'false');
           save();
           await renderDock();
+          renderMyShortcuts();
           return;
         }
         const app = { id: uid(), name, url, icon: null };
@@ -1373,6 +1588,7 @@ async function renderPopular({ fan = false } = {}) {
         b.setAttribute('aria-pressed', 'true');
         save();
         await renderDock();          // without a cached icon it's looked up in the background
+        renderMyShortcuts();
       } finally {
         delete b.dataset.busy;
       }
@@ -1414,6 +1630,7 @@ function notesPopItem() {
     sync();
     save();
     await renderDock();
+    renderMyShortcuts();
   });
   sync();
   return b;
@@ -1582,6 +1799,13 @@ const SETTINGS = [
     icon: ICON.bar,
     summary: () => `${state.settings.barStyle === 'drawer' ? 'Drawer' : 'Bar'} · ${state.settings.barCount} icons · ${state.settings.barScale}% size`,
     items: [
+      {
+        type: 'custom',
+        render: (el) => {
+          el.innerHTML = '<div class="s-label"><div class="s-title">Bottom shortcuts</div><div class="s-hint">Edit, reorder or remove shortcuts in this mode</div></div><div class="bar-apps" id="barAppsList"></div>';
+        },
+        refresh: () => renderBarShortcuts(),
+      },
       {
         type: 'segment', key: 'barStyle', label: 'Style',
         hint: () => (state.settings.barStyle === 'drawer' ? 'First apps in the bar, the arrow opens the rest' : 'Scrolls sideways when apps don’t fit'),
@@ -1948,6 +2172,71 @@ document.addEventListener('pointerdown', (e) => {
   closeSettings();
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sdlg.open && !document.querySelector('dialog[open]:not(#settingsDialog)')) closeSettings(); });
+
+const UP_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6 15l6-6 6 6"/></svg>';
+const DN_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>';
+function renderBarShortcuts() {
+  const box = $('#barAppsList');
+  if (!box) return;
+  const apps = profile().apps;
+  if (!apps.length) {
+    box.innerHTML = '<div class="bar-apps-empty">No shortcuts in this mode yet.</div>';
+  } else {
+    box.replaceChildren(...apps.map((app, i) => {
+      const row = document.createElement('div');
+      row.className = 'bar-app-row';
+      const img = document.createElement('img');
+      img.alt = '';
+      img.dataset.appIcon = app.id;
+      img.src = iconSrc(app);
+      const meta = document.createElement('div');
+      meta.className = 'bar-app-meta';
+      const name = document.createElement('div');
+      name.className = 'bar-app-name';
+      name.textContent = app.name;
+      const url = document.createElement('div');
+      url.className = 'bar-app-url';
+      url.textContent = app.builtin === 'notes' ? 'Built-in Notes' : (hostOf(app.url) || app.url);
+      meta.append(name, url);
+
+      const acts = document.createElement('div');
+      acts.className = 'bar-app-acts';
+      const mkBtn = (cls, label, html, fn, disabled = false) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `bar-app-ico ${cls}`.trim();
+        b.title = label;
+        b.setAttribute('aria-label', label);
+        b.innerHTML = html;
+        b.disabled = disabled;
+        b.addEventListener('click', fn);
+        return b;
+      };
+      const move = async (dir) => {
+        const j = i + dir;
+        if (j < 0 || j >= apps.length) return;
+        [apps[i], apps[j]] = [apps[j], apps[i]];
+        save();
+        await renderDock();
+        renderBarShortcuts();
+      };
+      acts.append(
+        mkBtn('', `Move ${app.name} up`, UP_ICO, () => move(-1), i === 0),
+        mkBtn('', `Move ${app.name} down`, DN_ICO, () => move(1), i === apps.length - 1),
+        mkBtn('', `Edit ${app.name}`, EDIT_ICO, () => openEditor(app)),
+        mkBtn('danger', `Remove ${app.name}`, DEL_ICO, () => removeApp(app)),
+      );
+      row.append(img, meta, acts);
+      return row;
+    }));
+  }
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'btn sm ghost';
+  add.textContent = '+ Add shortcut';
+  add.addEventListener('click', () => openEditor(null));
+  box.append(add);
+}
 
 function renderModeList() {
   const box = $('#modeList');

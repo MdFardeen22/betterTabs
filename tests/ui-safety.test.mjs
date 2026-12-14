@@ -11,6 +11,7 @@ test('newtab.html and styles.css align on tab aria-selected and recovery modal',
   const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
   assert.match(html, /id="addTabs"[\s\S]*role="tab" data-tab="apps" aria-selected="true"/);
   assert.match(html, /id="addTabs"[\s\S]*role="tab" data-tab="widgets" aria-selected="false"/);
+  assert.match(html, /id="asMine"[\s\S]*id="asMineList"/);
   assert.match(html, /id="engineOverlay"[^>]*role="dialog"[^>]*aria-modal="true"/);
   assert.match(css, /\.s-seg button\[aria-checked="true"\],\s*\.s-seg button\[aria-selected="true"\]/);
   assert.match(css, /\.wall-slot \.wi-x/);
@@ -119,6 +120,9 @@ test('app.js, widgets.js, and engine.js enforce URL/DOM safety and resize guards
   assert.match(appSrc, /safeHttpUrl\(a\.url\)/);
   assert.match(appSrc, /safeHttpUrl\(rec\.url\)/);
   assert.match(appSrc, /Object\.hasOwn\(p\.wallClocks,\s*id\)/);
+  assert.match(appSrc, /function renderMyShortcuts\(\)/);
+  assert.match(appSrc, /function renderBarShortcuts\(\)/);
+  assert.match(appSrc, /const isNotes = app\?\.builtin === 'notes'/);
 
   assert.doesNotMatch(widgetsSrc, /data-mode="\$\{others\[0\]\.id\}"/);
   assert.doesNotMatch(widgetsSrc, /list\.splice\(i,\s*1\)/);
