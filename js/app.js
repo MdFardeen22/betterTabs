@@ -34,11 +34,14 @@ function safeHttpUrl(u) {
 const DEFAULT_SETTINGS = {
   brandfetchId: '',
   clock24: false,
+  clockSec: true,      // show seconds & animate clock digits every tick
   clockMini: false,    // small clock in the top bar instead of the big one
   night: false,
   barStyle: 'bar',     // 'bar' | 'drawer'
   barCount: 8,         // icons visible in the app bar
   barScale: 100,       // % size of the app bar and its icons
+  appsPopup: true,     // open dock shortcuts in a floating popup window
+  popupMode: 'window', // 'window' (Chrome popup, works for all sites) | 'embed' (in-page animated popup)
   showAdvanced: false,
   widgetsShown: true,      // top-right button shows / hides widgets
   searchOn: true,          // search bar above the bar / Keep watching
@@ -55,6 +58,11 @@ const DEFAULT_SETTINGS = {
   weatherUnit: 'celsius',  // 'celsius' | 'fahrenheit'
   weatherLoc: null,        // null = not set yet, { auto: true } = my location, else a city { name, lat, lon }
   clockScale: 100,     // % of the default clock size
+  dateScale: 100,      // % of the default date size
+  wxScale: 100,        // % of the default weather size
+  clockX: null,        // null = centered (50vw), else horizontal %
+  datePos: null,       // null = default above clock, else { x, y } in %
+  wxPos: null,         // null = beside date, else { x, y } in %
   clockWeight: 400,    // 200–700 (variable font)
   clockColor: 'default', // 'default' (white, or dark on a light wallpaper) | 'white' | 'dark' | 'w0'–'w4' | 'custom'
   clockCustom: '#ffb36b',  // the colour picker's choice
@@ -75,7 +83,7 @@ const watchKey = (id) => 'watch:' + id;
 // The clock belongs to the wallpaper on each mode. profile.wallClocks[wallpaperId] keeps
 // position (`top`), the CLOCK_KEYS, and whether the date shows. Switching pictures
 // restores that picture's clock instead of carrying the last one over.
-const CLOCK_KEYS = ['clock24', 'clockMini', 'clockScale', 'clockWeight', 'clockColor', 'clockCustom', 'clockFade'];
+const CLOCK_KEYS = ['clock24', 'clockSec', 'clockMini', 'clockScale', 'dateScale', 'wxScale', 'clockX', 'datePos', 'wxPos', 'clockWeight', 'clockColor', 'clockCustom', 'clockFade'];
 const activeOf = (st) => st.profiles.find((p) => p.id === st.activeProfile);
 const wallKey = (p) => p?.wallpaper || 'builtin';
 function clockDefaults(id) {
@@ -210,16 +218,31 @@ function applyAllSettings() {
   syncAdvanced();
 }
 
+const CLOCK_SCALE_MIN = 35;
+const CLOCK_SCALE_MAX = 180;
+const SUB_SCALE_MIN = 50;
+const SUB_SCALE_MAX = 250;
+const BAR_SCALE_MIN = 55;
+const BAR_SCALE_MAX = 150;
 function applyTypeStyle() {
   const st = state.settings, root = document.documentElement.style;
+  st.clockScale = Math.max(CLOCK_SCALE_MIN, Math.min(CLOCK_SCALE_MAX, Number(st.clockScale) || 100));
+  st.dateScale = Math.max(SUB_SCALE_MIN, Math.min(SUB_SCALE_MAX, Number(st.dateScale) || 100));
+  st.wxScale = Math.max(SUB_SCALE_MIN, Math.min(SUB_SCALE_MAX, Number(st.wxScale) || 100));
+  st.barScale = Math.max(BAR_SCALE_MIN, Math.min(BAR_SCALE_MAX, Number(st.barScale) || 100));
   document.body.classList.toggle('no-date', st.showDate === false);
   root.setProperty('--clock-scale', st.clockScale / 100);
+  root.setProperty('--date-scale', st.dateScale / 100);
+  root.setProperty('--wx-scale', st.wxScale / 100);
+  applyClockFreePositions();
   root.setProperty('--clock-weight', st.clockWeight);
   root.setProperty('--wall-blur', st.wallBlur || 0);
   setClock24(st.clock24); // widgets, weather and Notes follow the clock's 12/24-hour choice
   root.setProperty('--bar-scale', st.barScale / 100);
+  $('#dockSep')?.setAttribute('aria-valuenow', String(Math.round(st.barScale)));
   document.body.classList.toggle('clock-mini', !!st.clockMini);
   applyClockColor();
+  if (typeof tick === 'function' && lastMinute) tick();
   if (typeof updateArrows === 'function') requestAnimationFrame(updateArrows);
   if (typeof fitTopbar === 'function') requestAnimationFrame(fitTopbar);
 }
@@ -334,23 +357,408 @@ function showIcon(id, src) {
 const dateEl = $('#dateText');
 const clockEl = $('#clock');
 let lastMinute = '';
+let lastClockMeta = '';
+let clockTimer = 0;
+
+function makeClockSlot(cls = '') {
+  const s = document.createElement('span');
+  s.className = 'ck-slot' + (cls ? ' ' + cls : '');
+  const cur = document.createElement('span');
+  cur.className = 'ck-cur ck-glyph';
+  s.append(cur);
+  return s;
+}
+
+function wireResizableBox(box, { min, max, get, set, resetVal = 100, minD0 = 24, title = 'Drag corners to resize · Double-click corner to reset', onCommit } = {}) {
+  box.title = title;
+  const badge = document.createElement('span');
+  badge.className = 'ck-badge';
+  badge.setAttribute('aria-hidden', 'true');
+  box.append(badge);
+  for (const dir of ['nw', 'ne', 'sw', 'se']) {
+    const rz = document.createElement('span');
+    rz.className = `ck-rz ck-rz-${dir}`;
+    rz.dataset.rz = dir;
+    rz.setAttribute('aria-hidden', 'true');
+    rz.addEventListener('dblclick', (e) => {
+      if (state.settings.clockMini) return;
+      e.preventDefault();
+      e.stopPropagation();
+      set(resetVal);
+      onCommit?.();
+    });
+    rz.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || state.settings.clockMini) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = e.pointerId;
+      const r0 = box.getBoundingClientRect();
+      const cx = (r0.left + r0.right) / 2;
+      const cy = (r0.top + r0.bottom) / 2;
+      const vx0 = e.clientX - cx;
+      const vy0 = e.clientY - cy;
+      const ax0 = Math.max(minD0, Math.abs(vx0));
+      const ay0 = Math.max(12, Math.abs(vy0));
+      const sxSign = vx0 >= 0 ? 1 : -1;
+      const sySign = vy0 >= 0 ? 1 : -1;
+      const s0 = Number(get()) || resetVal;
+      let lastX = e.clientX, lastY = e.clientY, raf = 0;
+
+      box.classList.add('clock-resizing');
+      document.body.classList.add('resizing-clock');
+      rz.setPointerCapture(pid);
+
+      const paint = () => {
+        raf = 0;
+        const rx = ((lastX - cx) * sxSign) / ax0;
+        const ry = ((lastY - cy) * sySign) / ay0;
+        const ratio = Math.max(0.15, (rx + ry) / 2);
+        const next = Math.round(Math.max(min, Math.min(max, s0 * ratio)));
+        set(next);
+        badge.textContent = `${next}%`;
+      };
+      const move = (ev) => {
+        if (ev.pointerId !== pid) return;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (!raf) raf = requestAnimationFrame(paint);
+      };
+      const stop = (ev) => {
+        if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+        if (raf) { cancelAnimationFrame(raf); paint(); }
+        removeEventListener('pointermove', move);
+        removeEventListener('pointerup', stop);
+        removeEventListener('pointercancel', stop);
+        removeEventListener('blur', stop);
+        box.classList.remove('clock-resizing');
+        document.body.classList.remove('resizing-clock');
+        onCommit?.();
+      };
+      addEventListener('pointermove', move);
+      addEventListener('pointerup', stop);
+      addEventListener('pointercancel', stop);
+      addEventListener('blur', stop);
+      paint();
+    });
+    box.append(rz);
+  }
+  return badge;
+}
+
+const clockSlots = (() => {
+  const main = document.createElement('span');
+  main.className = 'ck-main';
+  const h1 = makeClockSlot();
+  const h2 = makeClockSlot();
+  const colonM = document.createElement('span');
+  colonM.className = 'ck-colon ck-glyph';
+  colonM.textContent = ':';
+  const m1 = makeClockSlot();
+  const m2 = makeClockSlot();
+  main.append(h1, h2, colonM, m1, m2);
+
+  const tail = document.createElement('span');
+  tail.className = 'ck-tail';
+  const ampm = makeClockSlot('ck-ampm');
+  const secWrap = document.createElement('span');
+  secWrap.className = 'ck-sec';
+  const colonS = document.createElement('span');
+  colonS.className = 'ck-colon ck-glyph';
+  colonS.textContent = ':';
+  const s1 = makeClockSlot();
+  const s2 = makeClockSlot();
+  secWrap.append(colonS, s1, s2);
+  tail.append(ampm, secWrap);
+
+  const box = document.createElement('span');
+  box.className = 'ck-box';
+  const digits = document.createElement('span');
+  digits.className = 'ck-digits';
+  digits.append(main, tail);
+  box.append(digits);
+
+  clockEl.replaceChildren(box);
+  const badge = wireResizableBox(box, {
+    min: CLOCK_SCALE_MIN, max: CLOCK_SCALE_MAX,
+    get: () => state.settings.clockScale,
+    set: (v) => { state.settings.clockScale = v; document.documentElement.style.setProperty('--clock-scale', v / 100); },
+    resetVal: DEFAULT_SETTINGS.clockScale,
+    minD0: 30,
+    title: 'Drag corners to resize · Drag up/down to position · Double-click corner to reset',
+    onCommit: () => { stashClock(); save(); settingsUI.refresh(); },
+  });
+  return { h1, h2, m1, m2, s1, s2, ampm, tail, secWrap, box, badge };
+})();
+
+function applyClockFreePositions() {
+  const root = document.documentElement.style;
+  const st = state.settings;
+  if (st.clockX != null && Number.isFinite(+st.clockX)) root.setProperty('--clock-x', String(+st.clockX));
+  else root.removeProperty('--clock-x');
+
+  const dateBox = document.querySelector('.rsz-date');
+  if (st.datePos && Number.isFinite(+st.datePos.x) && Number.isFinite(+st.datePos.y)) {
+    root.setProperty('--date-x', String(+st.datePos.x));
+    root.setProperty('--date-y', String(+st.datePos.y));
+    dateBox?.classList.add('is-free');
+  } else {
+    root.removeProperty('--date-x');
+    root.removeProperty('--date-y');
+    dateBox?.classList.remove('is-free');
+  }
+
+  const wxHost = $('#weather');
+  if (st.wxPos && Number.isFinite(+st.wxPos.x) && Number.isFinite(+st.wxPos.y)) {
+    root.setProperty('--wx-x', String(+st.wxPos.x));
+    root.setProperty('--wx-y', String(+st.wxPos.y));
+    wxHost?.classList.add('is-free');
+  } else {
+    root.removeProperty('--wx-x');
+    root.removeProperty('--wx-y');
+    wxHost?.classList.remove('is-free');
+  }
+}
+
+function wireDraggableBox(box, badge, { beforeStart, getStart, onMove, onCommit } = {}) {
+  box.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || state.settings.clockMini || e.target.closest('.ck-rz')) return;
+    e.preventDefault();
+    const pid = e.pointerId;
+    const x0 = e.clientX, y0 = e.clientY;
+    let startVal = null, lastX = x0, lastY = y0, raf = 0, moved = false;
+
+    const paint = () => {
+      raf = 0;
+      const vw = Math.max(320, innerWidth || 1000);
+      const vh = Math.max(300, innerHeight || 800);
+      const dxPct = ((lastX - x0) / vw) * 100;
+      const dyPct = ((lastY - y0) / vh) * 100;
+      const label = onMove(startVal, dxPct, dyPct, lastX - x0, lastY - y0);
+      if (label && badge) badge.textContent = label;
+    };
+    const move = (ev) => {
+      if (ev.pointerId !== pid) return;
+      if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+      if (!moved) {
+        moved = true;
+        beforeStart?.();
+        startVal = getStart();
+        box.classList.add('clock-moving');
+        document.body.classList.add('resizing-clock');
+        box.setPointerCapture(pid);
+      }
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!raf) raf = requestAnimationFrame(paint);
+    };
+    const stop = (ev) => {
+      if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+      if (raf) { cancelAnimationFrame(raf); if (moved) paint(); }
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', stop);
+      removeEventListener('pointercancel', stop);
+      removeEventListener('blur', stop);
+      if (moved) {
+        box.classList.remove('clock-moving');
+        document.body.classList.remove('resizing-clock');
+        onCommit?.();
+      }
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', stop);
+    addEventListener('pointercancel', stop);
+    addEventListener('blur', stop);
+  });
+}
+
+function snapshotBoxPct(el) {
+  const r = el.getBoundingClientRect();
+  const vw = Math.max(320, innerWidth || 1000);
+  const vh = Math.max(300, innerHeight || 800);
+  return {
+    x: Math.round(Math.max(4, Math.min(96, ((r.left + r.right) / 2 / vw) * 100)) * 10) / 10,
+    y: Math.round(Math.max(4, Math.min(96, ((r.top + r.bottom) / 2 / vh) * 100)) * 10) / 10,
+  };
+}
+
+// Wrap Date & Weather in independent corner-resizable & 2D-draggable boxes, plus 2D drag on Clock
+(() => {
+  const dateBox = document.createElement('span');
+  dateBox.className = 'rsz-box rsz-date';
+  dateEl.parentNode.insertBefore(dateBox, dateEl);
+  dateBox.append(dateEl);
+  const dateBadge = wireResizableBox(dateBox, {
+    min: SUB_SCALE_MIN, max: SUB_SCALE_MAX,
+    get: () => state.settings.dateScale,
+    set: (v) => { state.settings.dateScale = v; document.documentElement.style.setProperty('--date-scale', v / 100); },
+    resetVal: DEFAULT_SETTINGS.dateScale,
+    minD0: 16,
+    title: 'Drag to move · Drag corners to resize · Double-click corner to reset',
+    onCommit: () => { stashClock(); save(); settingsUI.refresh(); },
+  });
+
+  const wxHost = $('#weather');
+  const wxBox = document.createElement('span');
+  wxBox.className = 'rsz-box rsz-wx';
+  const wxInner = document.createElement('span');
+  wxInner.className = 'rsz-wx-inner';
+  wxInner.append($('#wxIcon'), $('#wxTemp'));
+  wxBox.append(wxInner);
+  wxHost.append(wxBox);
+  const wxBadge = wireResizableBox(wxBox, {
+    min: SUB_SCALE_MIN, max: SUB_SCALE_MAX,
+    get: () => state.settings.wxScale,
+    set: (v) => { state.settings.wxScale = v; document.documentElement.style.setProperty('--wx-scale', v / 100); },
+    resetVal: DEFAULT_SETTINGS.wxScale,
+    minD0: 14,
+    title: 'Drag to move · Drag corners to resize · Double-click corner to reset',
+    onCommit: () => { stashClock(); save(); settingsUI.refresh(); },
+  });
+
+  // Independent 2D drag for Date
+  wireDraggableBox(dateBox, dateBadge, {
+    beforeStart: () => {
+      if (!state.settings.wxPos && !wxHost.hidden) {
+        state.settings.wxPos = snapshotBoxPct(wxBox);
+        applyClockFreePositions();
+      }
+      if (!state.settings.datePos) {
+        state.settings.datePos = snapshotBoxPct(dateBox);
+        applyClockFreePositions();
+      }
+    },
+    getStart: () => ({ ...(state.settings.datePos || snapshotBoxPct(dateBox)) }),
+    onMove: (s, dxPct, dyPct) => {
+      const x = Math.round(Math.max(4, Math.min(96, s.x + dxPct)) * 10) / 10;
+      const y = Math.round(Math.max(4, Math.min(96, s.y + dyPct)) * 10) / 10;
+      state.settings.datePos = { x, y };
+      applyClockFreePositions();
+      return `${Math.round(x)}%, ${Math.round(y)}%`;
+    },
+    onCommit: () => { stashClock(); save(); },
+  });
+
+  // Independent 2D drag for Weather
+  wireDraggableBox(wxBox, wxBadge, {
+    beforeStart: () => {
+      if (!state.settings.datePos && state.settings.showDate !== false) {
+        state.settings.datePos = snapshotBoxPct(dateBox);
+        applyClockFreePositions();
+      }
+      if (!state.settings.wxPos) {
+        state.settings.wxPos = snapshotBoxPct(wxBox);
+        applyClockFreePositions();
+      }
+    },
+    getStart: () => ({ ...(state.settings.wxPos || snapshotBoxPct(wxBox)) }),
+    onMove: (s, dxPct, dyPct) => {
+      const x = Math.round(Math.max(4, Math.min(96, s.x + dxPct)) * 10) / 10;
+      const y = Math.round(Math.max(4, Math.min(96, s.y + dyPct)) * 10) / 10;
+      state.settings.wxPos = { x, y };
+      applyClockFreePositions();
+      return `${Math.round(x)}%, ${Math.round(y)}%`;
+    },
+    onCommit: () => { stashClock(); save(); },
+  });
+
+  // Independent 2D drag for Clock (updates clockX & clockTop only)
+  const { box: clockBox, badge: clockBadge } = clockSlots;
+  let lastMovedTop = null;
+  wireDraggableBox(clockBox, clockBadge, {
+    getStart: () => ({ x: state.settings.clockX ?? 50, top: currentClockTop() }),
+    onMove: (s, dxPct, dyPct) => {
+      const x = Math.round(Math.max(5, Math.min(95, s.x + dxPct)) * 10) / 10;
+      const top = Math.round(Math.max(2, Math.min(80, s.top + dyPct)) * 2) / 2;
+      state.settings.clockX = x;
+      lastMovedTop = top;
+      applyClockFreePositions();
+      applyClockTop(top);
+      return `${Math.round(x)}%, ${top}%`;
+    },
+    onCommit: () => {
+      if (lastMovedTop != null) setClockTop(lastMovedTop);
+      lastMovedTop = null;
+      stashClock();
+      save();
+      settingsUI.refresh();
+    },
+  });
+})();
+
+function setClockSlot(slot, val, animate) {
+  if (slot.dataset.val === val) return;
+  const prevVal = slot.dataset.val;
+  slot.dataset.val = val;
+  slot.querySelectorAll('.ck-out').forEach((n) => n.remove());
+  clearTimeout(slot._animTimer);
+  const cur = slot.querySelector('.ck-cur, .ck-in') || slot.firstElementChild;
+  if (!animate || !prevVal || reducedMotion() || document.hidden) {
+    if (cur) {
+      cur.className = 'ck-cur ck-glyph';
+      cur.textContent = val;
+    }
+    return;
+  }
+  if (cur) cur.className = 'ck-out ck-glyph';
+  const next = document.createElement('span');
+  next.className = 'ck-in ck-glyph';
+  next.textContent = val;
+  slot.append(next);
+  const settle = () => {
+    clearTimeout(slot._animTimer);
+    cur?.remove();
+    if (next.isConnected) next.className = 'ck-cur ck-glyph';
+  };
+  next.addEventListener('animationend', settle, { once: true });
+  slot._animTimer = setTimeout(settle, 360);
+}
+
 function tick() {
+  clearTimeout(clockTimer);
   const now = new Date();
-  setClock24(state.settings.clock24); // every time on the page follows the clock's 12/24-hour choice
-  let h = now.getHours();
+  const is24 = !!state.settings.clock24;
+  const showSec = state.settings.clockSec !== false;
+  setClock24(is24); // every time on the page follows the clock's 12/24-hour choice
+
+  const rawH = now.getHours();
   const m = String(now.getMinutes()).padStart(2, '0');
-  if (!state.settings.clock24) h = h % 12 || 12;
-  const hh = state.settings.clock24 ? String(h).padStart(2, '0') : String(h);
-  const key = hh + ':' + m;
+  const s = String(now.getSeconds()).padStart(2, '0');
+  const h = is24 ? rawH : (rawH % 12 || 12);
+  const hh = is24 ? String(h).padStart(2, '0') : String(h);
+  const ap = rawH >= 12 ? 'PM' : 'AM';
+
+  const meta = `${is24}|${showSec}`;
+  const anim = meta === lastClockMeta && lastMinute !== '';
+  lastClockMeta = meta;
+
+  clockSlots.h1.hidden = hh.length < 2;
+  if (hh.length === 2) setClockSlot(clockSlots.h1, hh[0], anim);
+  else clockSlots.h1.dataset.val = '';
+  setClockSlot(clockSlots.h2, hh[hh.length - 1], anim);
+  setClockSlot(clockSlots.m1, m[0], anim);
+  setClockSlot(clockSlots.m2, m[1], anim);
+
+  clockSlots.secWrap.hidden = !showSec;
+  clockSlots.ampm.hidden = is24;
+  clockSlots.tail.hidden = is24 && !showSec;
+  if (showSec) {
+    setClockSlot(clockSlots.s1, s[0], anim);
+    setClockSlot(clockSlots.s2, s[1], anim);
+  }
+  if (!is24) setClockSlot(clockSlots.ampm, ap, anim);
+
+  const key = `${hh}:${m}:${is24 ? '24' : ap}`;
   if (key !== lastMinute) {
     lastMinute = key;
-    clockEl.textContent = `${hh}:${m}`;
     dateEl.textContent = now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
     document.title = 'New Tab';
     if (typeof fitTopbar === 'function') requestAnimationFrame(fitTopbar);
   }
-  setTimeout(tick, 1000 - now.getMilliseconds() + 5);
+  clockTimer = setTimeout(tick, 1000 - now.getMilliseconds() + 5);
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && lastMinute) tick();
+});
 
 /* ============================ top bar ============================ */
 
@@ -555,6 +963,18 @@ $('#nightBtn').addEventListener('click', () => {
 const track = $('#track');
 const dock = $('#dock');
 const tip = $('#tip');
+const openNativeWindows = new Map(); // windowId -> app.id
+
+function syncRunningTiles() {
+  const activeIds = new Set(openNativeWindows.values());
+  dock.querySelectorAll('.tile[data-id]').forEach((t) => t.classList.toggle('running', activeIds.has(t.dataset.id)));
+}
+
+if (typeof chrome !== 'undefined') {
+  chrome.windows?.onRemoved?.addListener((winId) => {
+    if (openNativeWindows.delete(winId)) syncRunningTiles();
+  });
+}
 
 function iconSrc(app) {
   if (app.builtin === 'notes') return NOTES_ICON;
@@ -588,7 +1008,11 @@ function tileFor(app) {
       queueIcon(app, { skipBrandfetch: true });
     }
   }, { once: false });
-  a.append(img);
+  const dot = document.createElement('span');
+  dot.className = 'tile-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  a.append(img, dot);
+  if ([...openNativeWindows.values()].includes(app.id)) a.classList.add('running');
   if (!app.icon || inflight.has(app.id)) a.classList.add('loading');
   return a;
 }
@@ -685,6 +1109,7 @@ async function renderDock() {
     play(before, tiles(), { key: tileKey });
   }
   for (const app of apps) if (needsIcon(app)) queueIcon(app);
+  syncRunningTiles();
 }
 
 function refreshTile(app) {
@@ -804,12 +1229,90 @@ function clearDockMag() {
   });
 }
 barRow.addEventListener('pointermove', (e) => {
-  if (e.pointerType !== 'mouse' || reducedMotion() || dock.classList.contains('open') || dragId || !$('#menu').hidden) return;
+  if (e.pointerType !== 'mouse' || reducedMotion() || dock.classList.contains('open') || dock.classList.contains('resizing') || dragId || !$('#menu').hidden) return;
+  if (e.target.closest?.('#dockSep')) { clearDockMag(); return; }
   magX = e.clientX;
   if (!magRaf) magRaf = requestAnimationFrame(applyDockMag);
 });
 barRow.addEventListener('pointerleave', clearDockMag);
 window.addEventListener('blur', clearDockMag);
+
+/* ---------- macOS dock divider resize (drag up = larger, drag down = smaller) ---------- */
+const dockSep = $('#dockSep');
+if (dockSep) {
+  let sepTipTimer = null;
+  const showScaleTip = (pctVal) => {
+    tipTile = null;
+    tip.textContent = `${Math.round(pctVal)}%`;
+    const r = dockSep.getBoundingClientRect();
+    const wrap = tip.parentElement.getBoundingClientRect();
+    const bar = dock.getBoundingClientRect();
+    tip.style.left = (r.left + r.width / 2 - wrap.left) + 'px';
+    tip.style.bottom = (wrap.bottom - bar.top + 12) + 'px';
+    tip.classList.add('show');
+  };
+  const setDockScale = (val, { persist = false } = {}) => {
+    state.settings.barScale = Math.round(Math.max(BAR_SCALE_MIN, Math.min(BAR_SCALE_MAX, val)));
+    applyTypeStyle();
+    if (persist) {
+      save();
+      if (sdlg.open) settingsUI.refresh();
+    }
+    return state.settings.barScale;
+  };
+  dockSep.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || dock.classList.contains('open')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearDockMag();
+    clearTimeout(sepTipTimer);
+    const pid = e.pointerId;
+    const startY = e.clientY;
+    const startScale = state.settings.barScale || 100;
+    dock.classList.add('resizing');
+    document.body.classList.add('resizing-dock');
+    dockSep.setPointerCapture(pid);
+    showScaleTip(startScale);
+    const move = (ev) => {
+      if (ev.pointerId !== pid) return;
+      // Dragging up (negative dy) increases size; dragging down (positive dy) decreases size.
+      const dy = startY - ev.clientY;
+      const next = setDockScale(startScale + dy * 0.75);
+      showScaleTip(next);
+    };
+    const stop = (ev) => {
+      if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', stop);
+      removeEventListener('pointercancel', stop);
+      removeEventListener('blur', stop);
+      dock.classList.remove('resizing');
+      document.body.classList.remove('resizing-dock');
+      setDockScale(state.settings.barScale, { persist: true });
+      clearDockMag();
+      sepTipTimer = setTimeout(hideTip, 650);
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', stop);
+    addEventListener('pointercancel', stop);
+    addEventListener('blur', stop);
+  });
+  dockSep.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    clearTimeout(sepTipTimer);
+    showScaleTip(setDockScale(100, { persist: true }));
+    sepTipTimer = setTimeout(hideTip, 800);
+  });
+  dockSep.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Home' && e.key !== '0') return;
+    e.preventDefault();
+    clearTimeout(sepTipTimer);
+    const cur = state.settings.barScale || 100;
+    const next = (e.key === 'Home' || e.key === '0') ? 100 : cur + (e.key === 'ArrowUp' ? 5 : -5);
+    showScaleTip(setDockScale(next, { persist: true }));
+    sepTipTimer = setTimeout(hideTip, 900);
+  });
+}
 
 function bounceTile(tile) {
   if (reducedMotion()) return;
@@ -833,7 +1336,30 @@ dock.addEventListener('click', (e) => {
     openEditor(app);
     return;
   }
-  if (state.settings.appsNewTab || e.metaKey || e.ctrlKey || app.builtin === 'notes') bounceTile(t);
+  if (e.metaKey || e.ctrlKey || e.shiftKey) {
+    bounceTile(t);
+    return;
+  }
+  if (app.builtin === 'notes') {
+    e.preventDefault();
+    clearDockMag();
+    bounceTile(t);
+    setDrawer(false);
+    openNotes();
+    return;
+  }
+  if (state.settings.appsPopup !== false) {
+    e.preventDefault();
+    const originEl = t.querySelector('img') || t;
+    const originRect = originEl.getBoundingClientRect();
+    clearDockMag();
+    bounceTile(t);
+    setDrawer(false);
+    if (state.settings.popupMode === 'embed') openAppPopup(app, { originEl, originRect });
+    else openNativeAppPopup(app);
+    return;
+  }
+  if (state.settings.appsNewTab) bounceTile(t);
 });
 
 /* ---------- carousel scrolling & trackpad swipe ---------- */
@@ -927,7 +1453,7 @@ document.addEventListener('pointerdown', (e) => {
 function allTiles() { return [...dock.querySelectorAll('.tile')].filter((t) => !t.closest('[inert]')); }
 document.addEventListener('keydown', (e) => {
   if (document.querySelector('dialog[open]') || !$('#menu').hidden || !$('#engineOverlay').hidden) return;
-  if (e.target.closest?.('input, textarea, select, [contenteditable="true"], [role="radiogroup"], .widget')) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable="true"], [role="radiogroup"], .widget, #popupLayer')) return;
   const open = dock.classList.contains('open');
   if (e.key === 'Escape' && open) { setDrawer(false); $('#drawerBtn')?.focus(); return; }
   if (e.key === 'ArrowUp' && state.settings.barStyle === 'drawer' && !open && dock.contains(document.activeElement)) {
@@ -1717,10 +2243,10 @@ const SETTINGS = [
     items: [
       // Everyday: Position, Size, 24-hour time. Advanced adds Weight, Fade, Colour and the rest.
       {
-        type: 'slider', label: 'Position', hint: 'Saved with this wallpaper, along with the rest of the clock', min: 2, max: 40, step: 0.5, format: pct,
+        type: 'slider', label: 'Position', hint: 'Saved with this wallpaper, along with the rest of the clock', min: 2, max: 80, step: 0.5, format: pct,
         get: currentClockTop, set: setClockTop, off: () => !!state.settings.clockMini,
       },
-      { ...typeSlider('clockScale', 'Size', 50, 150, 1, pct), off: () => !!state.settings.clockMini },
+      { ...typeSlider('clockScale', 'Size', CLOCK_SCALE_MIN, CLOCK_SCALE_MAX, 1, pct), off: () => !!state.settings.clockMini },
       { ...typeSlider('clockWeight', 'Weight', 200, 700, 1), advanced: true, off: () => !!state.settings.clockMini },
       {
         type: 'slider', label: 'Fade', hint: 'Fades out toward the bottom, into the scene', advanced: true, min: 0, max: 100, step: 5, format: (v) => (+v ? v + '%' : 'Off'),
@@ -1730,13 +2256,21 @@ const SETTINGS = [
       { type: 'custom', advanced: true, render: renderClockColors, refresh: (el) => { if (!el.contains(document.activeElement)) renderClockColors(el); } },
       {
         type: 'toggle', key: 'clock24', label: '24-hour time',
-        hint: () => (state.settings.clock24 ? 'Like 15:45, here and in widgets and weather' : 'Off: 12-hour, like 3:45 pm, everywhere'),
-        onChange: (v) => { setClock24(v); lastMinute = ''; widgets.reset(); },
+        hint: () => (state.settings.clock24 ? 'Like 15:45, here and in widgets and weather' : 'Off: 12-hour with AM/PM everywhere'),
+        onChange: (v) => { setClock24(v); lastMinute = ''; tick(); widgets.reset(); },
+      },
+      {
+        type: 'toggle', label: 'Show seconds',
+        hint: 'Live animated seconds beside the clock',
+        get: () => state.settings.clockSec !== false,
+        set: (v) => { state.settings.clockSec = v; save(); },
+        onChange: () => { lastMinute = ''; tick(); },
       },
       {
         type: 'toggle', label: 'Show date', advanced: true, hint: 'The day and date above the time',
         get: () => state.settings.showDate !== false, set: (v) => { state.settings.showDate = v; save(); }, onChange: () => applyTypeStyle(),
       },
+      { ...typeSlider('dateScale', 'Date size', SUB_SCALE_MIN, SUB_SCALE_MAX, 1, pct), off: () => !!state.settings.clockMini || state.settings.showDate === false },
       {
         type: 'toggle', key: 'clockMini', label: 'Small, in the top bar', advanced: true,
         hint: 'In line with the mode switch',
@@ -1812,8 +2346,24 @@ const SETTINGS = [
         options: [{ value: 'bar', label: 'Bar' }, { value: 'drawer', label: 'Drawer' }],
         onChange: () => renderDock(),
       },
-      { type: 'slider', key: 'barScale', label: 'Bar size', min: 70, max: 150, step: 1, format: pct, onChange: () => applyTypeStyle() },
+      { type: 'slider', key: 'barScale', label: 'Bar size', min: BAR_SCALE_MIN, max: BAR_SCALE_MAX, step: 1, format: pct, onChange: () => applyTypeStyle() },
       { type: 'slider', key: 'barCount', label: 'Icons shown', min: 3, max: 16, step: 1, advanced: true, onChange: () => renderDock() },
+      {
+        type: 'toggle', label: 'Open shortcuts in popup',
+        hint: 'Opens dock apps in a floating popup window',
+        get: () => state.settings.appsPopup !== false,
+        set: (v) => { state.settings.appsPopup = v; save(); },
+      },
+      {
+        type: 'segment', key: 'popupMode', label: 'Popup type',
+        hint: () => (state.settings.popupMode === 'embed'
+          ? 'Animated inside this tab (blocked by strict sites like IRCTC)'
+          : state.settings.popupMode === 'popup'
+            ? 'Compact Chrome popup without tab bar — works on every website'
+            : 'Floating Chrome window with full tab bar & URL bar — works on every website'),
+        options: [{ value: 'window', label: 'Chrome tab' }, { value: 'popup', label: 'Minimal' }, { value: 'embed', label: 'In-page' }],
+        onChange: () => {},
+      },
       {
         type: 'toggle', key: 'appsNewTab', label: 'Open apps in a new tab', advanced: true,
         hint: 'Keeps this page open behind them', onChange: () => renderDock(),
@@ -1902,6 +2452,7 @@ const SETTINGS = [
         options: [{ value: 'celsius', label: '°C' }, { value: 'fahrenheit', label: '°F' }],
         onChange: () => refreshWeather(true),
       },
+      { ...typeSlider('wxScale', 'Weather size', SUB_SCALE_MIN, SUB_SCALE_MAX, 1, pct), off: () => !!state.settings.clockMini || !state.settings.weatherOn },
       { type: 'custom', render: renderLocationRow, refresh: refreshLocationRow },
     ],
   },
@@ -2018,7 +2569,7 @@ async function resetClock() {
   if (!(await uiConfirm({ title: 'Reset the clock?', message: 'Position, size, weight, fade, colour, 24-hour time, date and small clock go back to how they started.', confirmLabel: 'Reset' }))) return;
   const st = state.settings, p = profile();
   const id = wallKey(p);
-  for (const k of ['clockScale', 'clockWeight', 'clockColor', 'clockCustom', 'clockMini', 'clock24']) st[k] = DEFAULT_SETTINGS[k];
+  for (const k of ['clockScale', 'dateScale', 'wxScale', 'clockX', 'datePos', 'wxPos', 'clockWeight', 'clockColor', 'clockCustom', 'clockMini', 'clock24']) st[k] = DEFAULT_SETTINGS[k];
   delete st.showDate;
   st.clockFade = BUILTINS[id]?.clockFade ?? currentWallRec?.clockFade ?? 0;
   if (p.wallClocks?.[id]) delete p.wallClocks[id].top;
@@ -2168,7 +2719,7 @@ document.addEventListener('pointerdown', (e) => {
   if (!sdlg.open) return;
   const t = e.target;
   if (sdlg.contains(t) || t.closest('#settingsBtn') || t.closest('dialog[open]:not(#settingsDialog)') || t.closest('#menu')) return;
-  if (!$('#engineOverlay').hidden) return;
+  if (!$('#engineOverlay').hidden || t.closest('#popupLayer')) return;
   closeSettings();
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sdlg.open && !document.querySelector('dialog[open]:not(#settingsDialog)')) closeSettings(); });
@@ -2320,10 +2871,18 @@ function tuneUnsavedWallClock() {
 function applyClockTop(v = currentClockTop()) {
   const root = document.documentElement.style;
   const iw = wallBg.naturalWidth, ih = wallBg.naturalHeight, W = innerWidth, H = innerHeight;
-  if (!iw || !ih) { root.setProperty('--clock-top', v + 'vh'); root.removeProperty('--wall-h'); return; }
+  const p = profile();
+  const baseTop = (!BUILTINS[wallKey(p)] && currentWallRec?.clockTop != null) ? currentWallRec.clockTop : DEFAULT_CLOCK_TOP;
+  if (!iw || !ih) {
+    root.setProperty('--clock-top', v + 'vh');
+    root.setProperty('--date-default-top', Math.max(2, baseTop - 3) + 'vh');
+    root.removeProperty('--wall-h');
+    return;
+  }
   const dh = ih * Math.max(W / iw, H / ih);   // the picture's height on screen (object-fit: cover)
   const y = (H - dh) * 0.42;                   // how far it's shifted up (object-position: 50% 42%)
   root.setProperty('--clock-top', (y + (v / 100) * dh) + 'px');
+  root.setProperty('--date-default-top', (y + ((Math.max(2, baseTop - 3)) / 100) * dh) + 'px');
   root.setProperty('--wall-h', dh + 'px');
 }
 addEventListener('resize', () => applyClockTop());
@@ -2774,6 +3333,462 @@ window.addEventListener('message', (e) => {
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !engineOverlay.hidden) closeEngine(); });
 engineOverlay.addEventListener('click', (e) => { if (e.target === engineOverlay) closeEngine(); });
+
+/* ============================ dock multi-window app popups ============================ */
+
+const popupLayer = $('#popupLayer');
+const POPUP_MIN_W = 340;
+const POPUP_MIN_H = 240;
+let popupTopZ = 10;
+let nativePopupIdx = 0;
+
+async function openNativeAppPopup(app) {
+  const safeUrl = safeHttpUrl(app.url);
+  if (!safeUrl) return;
+  if (typeof chrome === 'undefined' || !chrome?.windows?.create) {
+    openAppPopup(app);
+    return;
+  }
+  const n = nativePopupIdx++ % 6;
+  let width = Math.min(1040, Math.round((outerWidth || innerWidth || 1280) * 0.76));
+  let height = Math.min(760, Math.round((outerHeight || innerHeight || 860) * 0.8));
+  let left = Math.round((window.screenX || 0) + Math.max(0, (outerWidth || 1200) - width) / 2 + (n - 1) * 26);
+  let top = Math.round((window.screenY || 0) + Math.max(0, (outerHeight || 820) - height) / 2 + (n - 1) * 22);
+  try {
+    const cur = await chrome.windows.getCurrent();
+    if (cur && cur.width && cur.height) {
+      width = Math.max(420, Math.min(1100, Math.round(cur.width * 0.76)));
+      height = Math.max(420, Math.min(820, Math.round(cur.height * 0.82)));
+      left = Math.round((cur.left ?? 0) + Math.max(0, cur.width - width) / 2 + (n - 1) * 26);
+      top = Math.round((cur.top ?? 0) + Math.max(0, cur.height - height) / 2 + (n - 1) * 22);
+    }
+  } catch { /* fall back to window bounds */ }
+  try {
+    const win = await chrome.windows.create({
+      url: safeUrl,
+      type: state.settings.popupMode === 'popup' ? 'popup' : 'normal',
+      width,
+      height,
+      left,
+      top,
+      focused: true,
+    });
+    if (win?.id != null) {
+      openNativeWindows.set(win.id, app.id);
+      syncRunningTiles();
+    }
+  } catch {
+    location.assign(safeUrl);
+  }
+}
+
+function ensurePopupFrameRule(active = true) {
+  try {
+    if (!chrome.runtime?.sendMessage) return Promise.resolve();
+    return chrome.runtime.sendMessage({ type: 'popup-frame-tab', active: !!active }).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+function focusPopupWin(win) {
+  if (!win || !win.isConnected) return;
+  popupLayer.querySelectorAll('.ap-win.active').forEach((w) => { if (w !== win) w.classList.remove('active'); });
+  win.classList.add('active');
+  win.style.zIndex = String(++popupTopZ);
+}
+
+function setPopupWinRect(win, r) {
+  const vw = Math.max(POPUP_MIN_W, innerWidth || 800);
+  const vh = Math.max(POPUP_MIN_H, innerHeight || 600);
+  const width = Math.max(POPUP_MIN_W, Math.min(vw, Math.round(r.width)));
+  const height = Math.max(POPUP_MIN_H, Math.min(vh, Math.round(r.height)));
+  const left = Math.max(-(width - 140), Math.min(vw - 140, Math.round(r.left)));
+  const top = Math.max(0, Math.min(vh - 44, Math.round(r.top)));
+  win._rect = { left, top, width, height };
+  win.style.left = left + 'px';
+  win.style.top = top + 'px';
+  win.style.width = width + 'px';
+  win.style.height = height + 'px';
+}
+
+function resolvePopupOriginRect(originEl, fallbackRect) {
+  if (originEl?.isConnected) {
+    const inClosedDrawer = originEl.closest('.drawer-wrap') && !dock.classList.contains('open');
+    const el = inClosedDrawer ? ($('#drawerBtn') || dock) : originEl;
+    const r = el.getBoundingClientRect();
+    if (r.width > 4 && r.height > 4 && r.right > 0 && r.left < (innerWidth || 1200) && r.bottom > 0 && r.top < (innerHeight || 800)) {
+      return r;
+    }
+  }
+  if (fallbackRect?.width > 4 && fallbackRect?.height > 4) return fallbackRect;
+  const dockR = dock?.getBoundingClientRect?.();
+  return dockR?.width > 4 ? dockR : null;
+}
+
+function popupOriginTransform(winRect, targetRect) {
+  if (targetRect && targetRect.width > 4 && targetRect.height > 4) {
+    const dx = (targetRect.left + targetRect.width / 2) - (winRect.left + winRect.width / 2);
+    const dy = (targetRect.top + targetRect.height / 2) - (winRect.top + winRect.height / 2);
+    const sx = Math.max(0.06, Math.min(0.45, targetRect.width / Math.max(1, winRect.width)));
+    const sy = Math.max(0.06, Math.min(0.45, targetRect.height / Math.max(1, winRect.height)));
+    return `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+  }
+  return 'translate3d(0, 18px, 0) scale(0.35)';
+}
+
+function closePopupWin(win, { restoreFocus = true } = {}) {
+  if (!win || !win.isConnected || win.classList.contains('closing') || win.classList.contains('expanding')) return;
+  clearTimeout(win._loadTimer);
+  clearTimeout(win._openTimer);
+  if (win._onOpenTransEnd) {
+    win.removeEventListener('transitionend', win._onOpenTransEnd);
+    win._onOpenTransEnd = null;
+  }
+  win.classList.remove('active');
+  const wasFocused = win.contains(document.activeElement);
+  const ret = win._returnFocus;
+  const topWin = [...popupLayer.querySelectorAll('.ap-win:not(.closing)')]
+    .filter((w) => w !== win)
+    .sort((a, b) => (+b.style.zIndex || 0) - (+a.style.zIndex || 0))[0];
+  if (topWin) focusPopupWin(topWin);
+  else if (restoreFocus && wasFocused) (ret?.isConnected ? ret : dock.querySelector('.tile'))?.focus();
+
+  const finalize = () => {
+    clearTimeout(win._closeTimer);
+    if (win._onCloseTransEnd) {
+      win.removeEventListener('transitionend', win._onCloseTransEnd);
+      win._onCloseTransEnd = null;
+    }
+    const frame = win.querySelector('iframe');
+    if (frame) frame.src = 'about:blank';
+    win.remove();
+    if (!popupLayer.querySelector('.ap-win')) ensurePopupFrameRule(false);
+  };
+
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    finalize();
+    return;
+  }
+
+  const cs = getComputedStyle(win);
+  if (win.classList.contains('opening')) {
+    win.style.transform = cs.transform === 'none' ? 'translate3d(0, 0, 0) scale(1)' : cs.transform;
+    win.style.opacity = cs.opacity;
+    win.classList.remove('opening');
+  }
+  const winRect = win.getBoundingClientRect();
+  const targetRect = resolvePopupOriginRect(win._originEl, win._originRect);
+  win.classList.add('closing');
+  win.getBoundingClientRect();
+  win.style.transform = popupOriginTransform(winRect, targetRect);
+  win.style.opacity = '0';
+
+  win._onCloseTransEnd = (ev) => {
+    if (ev.target === win && ev.propertyName === 'transform') finalize();
+  };
+  win.addEventListener('transitionend', win._onCloseTransEnd);
+  win._closeTimer = setTimeout(finalize, 310);
+}
+
+const POPUP_ICONS = {
+  back: '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6"/></svg>',
+  forward: '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 18l6-6-6-6"/></svg>',
+  reload: '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4.5h-4.5"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+  openTab: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 3h7v7M10 14L21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>',
+  close: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>',
+};
+
+async function openAppPopup(app) {
+  const safeUrl = safeHttpUrl(app.url);
+  if (!safeUrl || !popupLayer) return;
+  const originOpt = arguments[1] || {};
+  const originEl = originOpt.originEl || (document.activeElement?.closest?.('.tile') ? (document.activeElement.querySelector('img') || document.activeElement) : null);
+  const originRect = originOpt.originRect || null;
+  closeSettings();
+  const win = document.createElement('section');
+  win.className = 'ap-win';
+  win.setAttribute('role', 'dialog');
+  win.setAttribute('aria-label', app.name);
+  win._returnFocus = document.activeElement;
+  win._originEl = originEl;
+  win._originRect = originRect;
+  win.innerHTML = `
+    <header class="ap-bar">
+      <div class="ap-app">
+        <img class="ap-ico" alt="">
+        <div class="ap-meta"><span class="ap-name"></span><span class="ap-host"></span></div>
+      </div>
+      <div class="ap-acts">
+        <button type="button" class="ap-btn ap-back" title="Back" aria-label="Back" disabled>${POPUP_ICONS.back}</button>
+        <button type="button" class="ap-btn ap-fwd" title="Forward" aria-label="Forward" disabled>${POPUP_ICONS.forward}</button>
+        <button type="button" class="ap-btn ap-reload" title="Reload" aria-label="Reload">${POPUP_ICONS.reload}</button>
+        <button type="button" class="ap-btn ap-full" title="Full screen (open in current tab)" aria-label="Full screen">${POPUP_ICONS.expand}<span>Full screen</span></button>
+        <a class="ap-btn ap-tab" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab">${POPUP_ICONS.openTab}</a>
+        <button type="button" class="ap-btn ap-close" title="Close" aria-label="Close">${POPUP_ICONS.close}</button>
+      </div>
+    </header>
+    <div class="ap-body">
+      <div class="ap-load"><span class="spinner"></span></div>
+      <iframe allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write; accelerometer; gyroscope; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+    </div>
+    ${['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map((d) => `<div class="ap-rz ap-rz-${d}" data-rz="${d}" aria-hidden="true"></div>`).join('')}`;
+
+  win.querySelector('.ap-ico').src = iconSrc(app);
+  win.querySelector('.ap-name').textContent = app.name;
+  win.querySelector('.ap-host').textContent = hostOf(safeUrl);
+  win.querySelector('.ap-tab').href = safeUrl;
+  const frame = win.querySelector('iframe');
+  frame.title = app.name;
+  const loadEl = win.querySelector('.ap-load');
+  const backBtn = win.querySelector('.ap-back');
+  const fwdBtn = win.querySelector('.ap-fwd');
+  const fullBtn = win.querySelector('.ap-full');
+  const bar = win.querySelector('.ap-bar');
+  win._currentUrl = safeUrl;
+  const sendNav = (dir) => {
+    try { frame.contentWindow?.postMessage({ type: 'bettertab-popup-nav', dir }, '*'); } catch {}
+  };
+  backBtn.addEventListener('click', () => sendNav('back'));
+  fwdBtn.addEventListener('click', () => sendNav('forward'));
+
+  const n = popupLayer.children.length % 6;
+  const initW = Math.min(840, Math.round((innerWidth || 1000) * 0.68));
+  const initH = Math.min(600, Math.round((innerHeight || 760) * 0.68));
+  const baseLeft = Math.max(16, Math.round(((innerWidth || 1000) - initW) / 2) + (n - 1) * 28);
+  const baseTop = Math.max(16, Math.round(((innerHeight || 760) - initH) * 0.36) + n * 24);
+  setPopupWinRect(win, {
+    left: Math.min(baseLeft, Math.max(16, (innerWidth || 1000) - initW - 16)),
+    top: Math.min(baseTop, Math.max(16, (innerHeight || 760) - initH - 16)),
+    width: initW,
+    height: initH,
+  });
+
+  win.addEventListener('pointerdown', () => focusPopupWin(win), true);
+  frame.addEventListener('load', () => { clearTimeout(win._loadTimer); loadEl.hidden = true; });
+  fullBtn.addEventListener('click', () => {
+    if (win.classList.contains('expanding') || win.classList.contains('closing')) return;
+    clearTimeout(win._openTimer);
+    if (win._onOpenTransEnd) {
+      win.removeEventListener('transitionend', win._onOpenTransEnd);
+      win._onOpenTransEnd = null;
+    }
+    win.classList.remove('opening');
+    win.style.transform = '';
+    win.style.opacity = '';
+    let targetUrl = win._currentUrl || safeUrl;
+    try {
+      const innerHref = safeHttpUrl(frame.contentWindow?.location?.href);
+      if (innerHref) targetUrl = innerHref;
+    } catch {}
+    focusPopupWin(win);
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      location.assign(targetUrl);
+      return;
+    }
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(fallbackTimer);
+      location.assign(targetUrl);
+    };
+    const fallbackTimer = setTimeout(go, 360);
+    win.addEventListener('transitionend', (ev) => {
+      if (ev.target === win && (ev.propertyName === 'width' || ev.propertyName === 'height')) go();
+    });
+    requestAnimationFrame(() => win.classList.add('expanding'));
+  });
+  win.querySelector('.ap-reload').addEventListener('click', async () => {
+    loadEl.hidden = false;
+    clearTimeout(win._loadTimer);
+    await ensurePopupFrameRule(true);
+    if (!win.isConnected || win.classList.contains('closing')) return;
+    if (win._hasFrameBridge) sendNav('reload');
+    else frame.src = win._currentUrl || safeUrl;
+    win._loadTimer = setTimeout(() => { loadEl.hidden = true; }, 4000);
+  });
+  win.querySelector('.ap-close').addEventListener('click', () => closePopupWin(win));
+
+  // Drag titlebar to move (GPU translate3d on rAF for max FPS)
+  bar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || e.target.closest('.ap-acts, button, a') || win.classList.contains('expanding') || win.classList.contains('closing')) return;
+    e.preventDefault();
+    focusPopupWin(win);
+    const pid = e.pointerId;
+    const x0 = e.clientX, y0 = e.clientY;
+    const r0 = { ...win._rect };
+    const vw = Math.max(POPUP_MIN_W, innerWidth || 800);
+    const vh = Math.max(POPUP_MIN_H, innerHeight || 600);
+    const minTx = -(r0.width - 140) - r0.left;
+    const maxTx = (vw - 140) - r0.left;
+    const minTy = -r0.top;
+    const maxTy = (vh - 44) - r0.top;
+    let tx = 0, ty = 0, dragRaf = 0;
+    win.classList.add('dragging');
+    bar.setPointerCapture(pid);
+    const paintDrag = () => {
+      dragRaf = 0;
+      win.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+    };
+    const move = (ev) => {
+      if (ev.pointerId !== pid) return;
+      tx = Math.round(Math.max(minTx, Math.min(maxTx, ev.clientX - x0)));
+      ty = Math.round(Math.max(minTy, Math.min(maxTy, ev.clientY - y0)));
+      if (!dragRaf) dragRaf = requestAnimationFrame(paintDrag);
+    };
+    const stop = (ev) => {
+      if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', stop);
+      removeEventListener('pointercancel', stop);
+      removeEventListener('blur', stop);
+      win.style.transform = '';
+      win.classList.remove('dragging');
+      if (tx || ty) setPopupWinRect(win, { ...r0, left: r0.left + tx, top: r0.top + ty });
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', stop);
+    addEventListener('pointercancel', stop);
+    addEventListener('blur', stop);
+  });
+  // 8-way edge & corner resize (rAF throttled)
+  win.querySelectorAll('.ap-rz').forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || win.classList.contains('expanding') || win.classList.contains('closing')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      focusPopupWin(win);
+      const dir = handle.dataset.rz;
+      const pid = e.pointerId;
+      const x0 = e.clientX, y0 = e.clientY;
+      const r0 = { ...win._rect };
+      let lastX = x0, lastY = y0, rzRaf = 0;
+      win.classList.add('resizing');
+      handle.setPointerCapture(pid);
+      const paintResize = () => {
+        rzRaf = 0;
+        const dx = lastX - x0, dy = lastY - y0;
+        let { left, top, width, height } = r0;
+        const vw = innerWidth || 1000, vh = innerHeight || 760;
+        if (dir.includes('e')) width = Math.min(vw - left, Math.max(POPUP_MIN_W, r0.width + dx));
+        if (dir.includes('s')) height = Math.min(vh - top, Math.max(POPUP_MIN_H, r0.height + dy));
+        if (dir.includes('w')) {
+          const maxLeft = r0.left + r0.width - POPUP_MIN_W;
+          left = Math.max(0, Math.min(maxLeft, r0.left + dx));
+          width = r0.left + r0.width - left;
+        }
+        if (dir.includes('n')) {
+          const maxTop = r0.top + r0.height - POPUP_MIN_H;
+          top = Math.max(0, Math.min(maxTop, r0.top + dy));
+          height = r0.top + r0.height - top;
+        }
+        setPopupWinRect(win, { left, top, width, height });
+      };
+      const move = (ev) => {
+        if (ev.pointerId !== pid) return;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (!rzRaf) rzRaf = requestAnimationFrame(paintResize);
+      };
+      const stop = (ev) => {
+        if (ev && ev.type !== 'blur' && ev.pointerId !== pid) return;
+        if (rzRaf) { cancelAnimationFrame(rzRaf); paintResize(); }
+        removeEventListener('pointermove', move);
+        removeEventListener('pointerup', stop);
+        removeEventListener('pointercancel', stop);
+        removeEventListener('blur', stop);
+        win.classList.remove('resizing');
+      };
+      addEventListener('pointermove', move);
+      addEventListener('pointerup', stop);
+      addEventListener('pointercancel', stop);
+      addEventListener('blur', stop);
+    });
+  });
+
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const startRect = originRect || resolvePopupOriginRect(originEl);
+    win.style.transform = popupOriginTransform(win._rect, startRect);
+    win.style.opacity = '0.35';
+    popupLayer.append(win);
+    focusPopupWin(win);
+    win.getBoundingClientRect();
+    win.classList.add('opening');
+    win.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    win.style.opacity = '1';
+    const finishOpen = () => {
+      if (!win.isConnected || win.classList.contains('closing')) return;
+      clearTimeout(win._openTimer);
+      if (win._onOpenTransEnd) {
+        win.removeEventListener('transitionend', win._onOpenTransEnd);
+        win._onOpenTransEnd = null;
+      }
+      win.classList.remove('opening');
+      if (!win.classList.contains('dragging') && !win.classList.contains('expanding')) {
+        win.style.transform = '';
+        win.style.opacity = '';
+      }
+    };
+    win._onOpenTransEnd = (ev) => {
+      if (ev.target === win && ev.propertyName === 'transform') finishOpen();
+    };
+    win.addEventListener('transitionend', win._onOpenTransEnd);
+    win._openTimer = setTimeout(finishOpen, 350);
+  } else {
+    popupLayer.append(win);
+    focusPopupWin(win);
+  }
+  await ensurePopupFrameRule(true);
+  if (!win.isConnected || win.classList.contains('closing')) return;
+  frame.src = safeUrl;
+  win._loadTimer = setTimeout(() => { loadEl.hidden = true; }, 4000);
+  fullBtn.focus({ preventScroll: true });
+}
+
+window.addEventListener('pagehide', () => {
+  if (popupLayer?.children.length) ensurePopupFrameRule(false);
+});
+window.addEventListener('message', (e) => {
+  if (e.data?.type !== 'bettertab-popup-state' || !popupLayer?.children.length) return;
+  const win = [...popupLayer.querySelectorAll('.ap-win:not(.closing)')].find(
+    (w) => w.querySelector('iframe')?.contentWindow === e.source,
+  );
+  if (!win) return;
+  win._hasFrameBridge = true;
+  const backBtn = win.querySelector('.ap-back');
+  const fwdBtn = win.querySelector('.ap-fwd');
+  if (backBtn) backBtn.disabled = !e.data.canBack;
+  if (fwdBtn) fwdBtn.disabled = !e.data.canForward;
+  const liveUrl = safeHttpUrl(e.data.url);
+  if (liveUrl) {
+    win._currentUrl = liveUrl;
+    const tabLink = win.querySelector('.ap-tab');
+    const hostEl = win.querySelector('.ap-host');
+    if (tabLink) tabLink.href = liveUrl;
+    if (hostEl) hostEl.textContent = hostOf(liveUrl);
+  }
+});
+
+window.addEventListener('blur', () => {
+  setTimeout(() => {
+    const win = document.activeElement?.closest?.('.ap-win');
+    if (win) focusPopupWin(win);
+  }, 0);
+});
+window.addEventListener('resize', () => {
+  popupLayer?.querySelectorAll('.ap-win:not(.expanding):not(.closing)').forEach((win) => {
+    if (win._rect) setPopupWinRect(win, win._rect);
+  });
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !popupLayer?.children.length) return;
+  const wins = [...popupLayer.querySelectorAll('.ap-win:not(.expanding):not(.closing)')].sort((a, b) => (+b.style.zIndex || 0) - (+a.style.zIndex || 0));
+  const active = document.activeElement?.closest?.('.ap-win') || wins[0];
+  if (active && (active.contains(document.activeElement) || wins.length === 1)) closePopupWin(active);
+});
 
 /* ============================ weather ============================ */
 

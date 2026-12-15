@@ -15,9 +15,59 @@ const NO_SIGNIN_BOX = {
   action: { type: 'modifyHeaders', responseHeaders: [{ header: 'www-authenticate', operation: 'remove' }] },
   condition: { urlFilter: '|https://mail.google.com/mail/u/*/feed/atom', resourceTypes: ['xmlhttprequest', 'other'] },
 };
-try {
-  chrome.declarativeNetRequest?.updateSessionRules({ removeRuleIds: [1], addRules: [NO_SIGNIN_BOX] }).catch(() => {});
-} catch { /* not supported: the background request alone already avoids the box */ }
+// Allow dock shortcuts to open inside BetterTab's in-page popup iframe (scoped strictly to
+// subframes initiated by this extension, never affecting normal browser tabs).
+const ALLOW_POPUP_FRAMES = {
+  id: 2,
+  priority: 1,
+  action: {
+    type: 'modifyHeaders',
+    responseHeaders: [
+      { header: 'x-frame-options', operation: 'remove' },
+      { header: 'frame-options', operation: 'remove' },
+      { header: 'content-security-policy', operation: 'remove' },
+      { header: 'content-security-policy-report-only', operation: 'remove' },
+    ],
+  },
+  condition: {
+    initiatorDomains: [chrome.runtime.id],
+    resourceTypes: ['sub_frame'],
+  },
+};
+const popupTabIds = new Set();
+async function syncPopupTabRule() {
+  try {
+    const ids = [...popupTabIds];
+    await chrome.declarativeNetRequest?.updateSessionRules({
+      removeRuleIds: [3],
+      addRules: ids.length ? [{
+        id: 3,
+        priority: 2,
+        action: ALLOW_POPUP_FRAMES.action,
+        condition: { tabIds: ids, resourceTypes: ['sub_frame'] },
+      }] : [],
+    });
+  } catch { /* fallback if unsupported */ }
+}
+const ensureSessionRules = () => {
+  try {
+    chrome.declarativeNetRequest?.updateSessionRules({
+      removeRuleIds: [1, 2],
+      addRules: [NO_SIGNIN_BOX, ALLOW_POPUP_FRAMES],
+    }).catch(() => {});
+  } catch { /* not supported: fallback continues cleanly */ }
+};
+ensureSessionRules();
+chrome.runtime?.onInstalled?.addListener(ensureSessionRules);
+chrome.runtime?.onStartup?.addListener(ensureSessionRules);
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  if (popupTabIds.delete(tabId)) syncPopupTabRule();
+});
+chrome.tabs?.onUpdated?.addListener((tabId, info) => {
+  if (info.url && !info.url.startsWith(chrome.runtime.getURL('')) && popupTabIds.delete(tabId)) {
+    syncPopupTabRule();
+  }
+});
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
@@ -40,8 +90,15 @@ async function readGmailSlot(u) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (sender.id !== chrome.runtime.id) return false;
+  if (msg?.type === 'popup-frame-tab' && sender.tab?.id >= 0 && sender.url?.startsWith(chrome.runtime.getURL(''))) {
+    if (msg.active) popupTabIds.add(sender.tab.id);
+    else popupTabIds.delete(sender.tab.id);
+    syncPopupTabRule().then(() => reply({ ok: true }));
+    return true;
+  }
   // Only BetterTab's own pages ask (content scripts on websites never send this).
-  if (msg?.type !== 'gmail-slot' || sender.id !== chrome.runtime.id || sender.tab?.url?.startsWith('http')) return false;
+  if (msg?.type !== 'gmail-slot' || sender.tab?.url?.startsWith('http')) return false;
   readGmailSlot(Number(msg.u) | 0).then(reply);
   return true; // reply comes later
 });

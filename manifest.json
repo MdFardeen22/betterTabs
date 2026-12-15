@@ -50,6 +50,16 @@
         "js/watch-hotstar.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "js/popup-frame.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
     }
   ],
   "permissions": [

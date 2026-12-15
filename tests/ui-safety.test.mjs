@@ -12,6 +12,8 @@ test('newtab.html and styles.css align on tab aria-selected and recovery modal',
   assert.match(html, /id="addTabs"[\s\S]*role="tab" data-tab="apps" aria-selected="true"/);
   assert.match(html, /id="addTabs"[\s\S]*role="tab" data-tab="widgets" aria-selected="false"/);
   assert.match(html, /id="asMine"[\s\S]*id="asMineList"/);
+  assert.match(html, /id="dockSep"[^>]*role="separator"/);
+  assert.match(html, /class="popup-layer"[^>]*id="popupLayer"/);
   assert.match(html, /id="engineOverlay"[^>]*role="dialog"[^>]*aria-modal="true"/);
   assert.match(css, /\.s-seg button\[aria-checked="true"\],\s*\.s-seg button\[aria-selected="true"\]/);
   assert.match(css, /\.wall-slot \.wi-x/);
@@ -123,6 +125,7 @@ test('app.js, widgets.js, and engine.js enforce URL/DOM safety and resize guards
   assert.match(appSrc, /function renderMyShortcuts\(\)/);
   assert.match(appSrc, /function renderBarShortcuts\(\)/);
   assert.match(appSrc, /const isNotes = app\?\.builtin === 'notes'/);
+  assert.match(appSrc, /async function openAppPopup\(app\)/);
 
   assert.doesNotMatch(widgetsSrc, /data-mode="\$\{others\[0\]\.id\}"/);
   assert.doesNotMatch(widgetsSrc, /list\.splice\(i,\s*1\)/);

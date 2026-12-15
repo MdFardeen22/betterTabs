@@ -20,6 +20,7 @@ import * as P from './pinterest.js';
 import { extraWidgets } from './widgets-more.js';
 import { teamWidgets } from './team-widgets.js';
 import { googleWidgets } from './google-widget.js';
+import { customWidgets } from './custom-widgets.js';
 import { fmtTime, use24 } from './timefmt.js';
 import { tidyHints } from './settings-ui.js';
 
@@ -166,12 +167,12 @@ export const WIDGET_TYPES = {
           const li = document.createElement('li');
           li.className = 'todo-item' + (it.done ? ' done' : '') + (it.star ? ' starred' : '');
           li.draggable = true;
-          li.innerHTML = `<span class="todo-check" aria-hidden="true"></span><span class="todo-text"></span><button type="button" class="todo-star" aria-pressed="${!!it.star}" aria-label="${it.star ? 'Unstar task' : 'Star task'}">${ICONS.star}</button><button type="button" class="todo-del" aria-label="Delete task">${ICONS.x}</button>`;
+          li.innerHTML = `<span class="todo-check" aria-hidden="true"></span><span class="todo-text"><span class="todo-track"></span></span><button type="button" class="todo-star" aria-pressed="${!!it.star}" aria-label="${it.star ? 'Unstar task' : 'Star task'}">${ICONS.star}</button><button type="button" class="todo-del" aria-label="Delete task">${ICONS.x}</button>`;
           li.setAttribute('role', 'checkbox');
           li.setAttribute('aria-checked', String(!!it.done));
           li.tabIndex = 0;
           const text = li.querySelector('.todo-text');
-          text.textContent = it.text;
+          text.firstElementChild.textContent = it.text;
           text.title = it.text + ' · Double-click to edit';
           // One click ticks it straight away. A double-click on the text edits it instead
           // (and takes back the tick its first click made).
@@ -221,6 +222,22 @@ export const WIDGET_TYPES = {
         requestAnimationFrame(fit);
       }
 
+      function fitMarquee() {
+        list.querySelectorAll('.todo-text').forEach((box) => {
+          const track = box.firstElementChild;
+          if (!track) return;
+          box.classList.remove('scrolling');
+          track.style.removeProperty('--todo-shift');
+          track.style.removeProperty('--todo-dur');
+          const over = Math.ceil(track.scrollWidth - box.clientWidth);
+          if (over > 4) {
+            track.style.setProperty('--todo-shift', `${-over}px`);
+            track.style.setProperty('--todo-dur', `${Math.max(4, Math.min(18, over / 28 + 2.5)).toFixed(2)}s`);
+            box.classList.add('scrolling');
+          }
+        });
+      }
+
       // When the tasks don't fit, the list scrolls and stops halfway through a row, so it's
       // clear there's more. The space after the last row keeps it clear of the corner button.
       function fit() {
@@ -235,6 +252,7 @@ export const WIDGET_TYPES = {
           scroller.style.height = (Math.max(1, Math.floor((avail - row / 2) / row)) + 0.5) * row + 'px';
         }
         scroller.scrollTop = top;
+        fitMarquee();
       }
       new ResizeObserver(() => fit()).observe(body);
 
@@ -662,7 +680,7 @@ export const WIDGET_TYPES = {
 /* ---------- Pinterest ---------- */
 const pinMemo = new Map(); // widget id -> last pins, so a settings change redraws instantly
 
-Object.assign(WIDGET_TYPES, extraWidgets, teamWidgets, googleWidgets);
+Object.assign(WIDGET_TYPES, extraWidgets, teamWidgets, googleWidgets, customWidgets);
 
 WIDGET_TYPES.pinterest = {
   name: 'Pinterest',
@@ -1324,6 +1342,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   // Size changes from the gear menu. False when the bigger size has no room.
   function resizeTo(w, size) {
     if (usedCells(getList(), w) + cellCount({ size }) > Math.max(capacity(), usedCells(getList()))) { showNoRoom(FULL_TEXT); return false; }
+    delete w.pw;
+    delete w.ph;
     if (!gridOn()) { w.size = size; return true; }
     const g = grid();
     const p = spotFor(g, w, size);
@@ -1344,7 +1364,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       + (look === 'own' ? ' theme-own' : look !== 'glass' ? ' bg-' + look : '');
     el.dataset.id = w.id;
     // Every widget gets this same header: icon, name, count. Settings open from the right-click menu.
-    el.innerHTML = `<header class="w-head" title="Drag to move (or press and hold anywhere) · Right-click for settings"><span class="w-icon">${type.icon}</span><span class="w-name"></span><span class="w-count"></span></header><div class="w-body"></div>`;
+    el.innerHTML = `<header class="w-head" title="Drag to move · Drag edges to resize · Right-click for settings"><span class="w-icon">${type.icon}</span><span class="w-name"></span><span class="w-count"></span></header><div class="w-body"></div>`
+      + ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map((d) => `<div class="w-rz w-rz-${d}" data-rz="${d}" aria-hidden="true"></div>`).join('');
     el.querySelector('.w-name').textContent = w.data.title || type.name;
     const count = el.querySelector('.w-count');
     type.mount(el.querySelector('.w-body'), w, {
@@ -1358,6 +1379,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       // 'Settings' from inside a widget (e.g. an empty world clock's 'Choose cities')
     });
     enableDrag(el, w);
+    enableResize(el, w);
     return el;
   }
 
@@ -1830,6 +1852,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       if (!p) p = { x: Math.max(0, Math.min(want.x, g.across - cw)), y: Math.max(0, Math.min(want.y, g.down - ch)) };
       placed.push({ gx: p.x, gy: p.y, size: w.size });
       el.classList.add('free');
+      el.style.width = '';
+      el.style.height = '';
       free.append(el);
       const px = cellPx(g, p);
       el.style.left = px.x + 'px';
@@ -1841,8 +1865,18 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
 
   // Free widgets are stored as fractions of the window so they keep their spot on resize.
   function place(el, w) {
+    const b = bounds();
+    if (w.pw && w.ph) {
+      const pw = Math.round(Math.max(140, Math.min(b.right - b.left, w.pw)));
+      const ph = Math.round(Math.max(120, Math.min(b.bottom - b.top, w.ph)));
+      el.style.width = pw + 'px';
+      el.style.height = ph + 'px';
+    } else {
+      el.style.width = '';
+      el.style.height = '';
+    }
     const r = el.getBoundingClientRect();
-    const p = clampTo(w.x * innerWidth, w.y * innerHeight, r.width, r.height);
+    const p = clampTo((w.x ?? 0.7) * innerWidth, (w.y ?? 0.2) * innerHeight, r.width, r.height);
     el.style.left = p.x + 'px';
     el.style.top = p.y + 'px';
   }
@@ -1866,24 +1900,22 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toast.classList.remove('in'), 2200);
   }
-  // Pick a widget up by its title bar or anywhere along its border (a thin band inside the edge).
-  // It only lifts once the pointer actually moves, so clicks near the edge still do what they did.
-  const EDGE = 14;     // px band along every edge
+  // Pick a widget up by dragging any non-interactive part of the card; scrollable lists use press-and-hold.
   const LIFT = 4;      // px of movement before it lifts
-  const HOLD = 300;    // ms to press and hold anywhere else in the widget to pick it up
+  const HOLD = 300;    // ms to press and hold inside scrollable lists to pick up
   const WOBBLE = 6;    // px the pointer may drift while holding
   function enableDrag(el, w) {
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest('button, a, input, textarea, select, label, [contenteditable="true"]')) return;
-      const r = el.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
-      const onHead = y <= 44;
-      const onEdge = x <= EDGE || y <= EDGE || r.width - x <= EDGE || r.height - y <= EDGE;
-      // leave scrollbars alone
+      if (e.target.closest('button, a, input, textarea, select, label, [contenteditable="true"], .w-rz')) return;
       const t = e.target;
+      const scroller = t.closest?.('.todo-scroll, .hb-list, .wc-list, .ag-list, .nt-list, .qt-text, .fd-pick');
+      if (scroller && scroller.scrollHeight > scroller.clientHeight + 2) {
+        if (t !== el && e.offsetX >= scroller.clientWidth) return;
+        holdToLift(el, w, e);
+        return;
+      }
       if (t !== el && t.scrollHeight > t.clientHeight && e.offsetX >= t.clientWidth) return;
-      if (!onHead && !onEdge) { holdToLift(el, w, e); return; }
       const pid = e.pointerId, x0 = e.clientX, y0 = e.clientY;
       const off = () => { removeEventListener('pointermove', wait); removeEventListener('pointerup', off); removeEventListener('pointercancel', off); };
       const wait = (ev) => {
@@ -1897,6 +1929,175 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       addEventListener('pointermove', wait);
       addEventListener('pointerup', off);
       addEventListener('pointercancel', off);
+    });
+  }
+
+  function rankWidgetSizes(allowed, g, width, height) {
+    return allowed
+      .map(([sid]) => {
+        const [cw, ch] = CELLS[sid];
+        const tw = cw * g.pitch - g.gap;
+        const th = ch * g.pitchY - g.gapY;
+        return { sid, cw, ch, dist: (width - tw) ** 2 + (height - th) ** 2 };
+      })
+      .sort((a, c) => a.dist - c.dist);
+  }
+
+  function enableResize(el, w) {
+    el.querySelectorAll('.w-rz').forEach((handle) => {
+      handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        getSelection()?.removeAllRanges();
+        const dir = handle.dataset.rz;
+        const pid = e.pointerId;
+        const r0 = el.getBoundingClientRect();
+        const x0 = e.clientX, y0 = e.clientY;
+        const g = grid();
+        const b = bounds();
+        const snapping = gridOn();
+        const allowed = sizesOf(w.type);
+        const [oldCw, oldCh] = cellsOf(w);
+        const taken = takenBy(getList(), w);
+        const totalCap = Math.max(capacity(), usedCells(getList()));
+        const usedOther = usedCells(getList(), w);
+        const minW = Math.max(140, Math.round(2 * g.pitch - g.gap));
+        const minH = Math.max(120, Math.round(2 * g.pitchY - g.gapY));
+
+        let lastX = x0, lastY = y0, rzRaf = 0;
+        let candSize = w.size;
+        let candSpot = snapping && w.gx != null ? { x: w.gx, y: w.gy } : null;
+        let curRect = { left: r0.left, top: r0.top, width: r0.width, height: r0.height };
+
+        el.classList.add('w-resizing');
+        el.style.left = r0.left + 'px';
+        el.style.top = r0.top + 'px';
+        el.style.width = r0.width + 'px';
+        el.style.height = r0.height + 'px';
+        layer.append(el);
+        document.body.classList.add('resizing-widget');
+        showZones(true);
+
+        const paint = () => {
+          rzRaf = 0;
+          const dx = lastX - x0, dy = lastY - y0;
+          let left = r0.left, top = r0.top, width = r0.width, height = r0.height;
+          if (dir.includes('e')) width = Math.max(minW, Math.min(b.right - left, r0.width + dx));
+          if (dir.includes('s')) height = Math.max(minH, Math.min(b.bottom - top, r0.height + dy));
+          if (dir.includes('w')) {
+            const maxLeft = r0.right - minW;
+            left = Math.max(b.left, Math.min(maxLeft, r0.left + dx));
+            width = r0.right - left;
+          }
+          if (dir.includes('n')) {
+            const maxTop = r0.bottom - minH;
+            top = Math.max(b.top, Math.min(maxTop, r0.top + dy));
+            height = r0.bottom - top;
+          }
+          curRect = { left, top, width, height };
+          el.style.left = Math.round(left) + 'px';
+          el.style.top = Math.round(top) + 'px';
+          el.style.width = Math.round(width) + 'px';
+          el.style.height = Math.round(height) + 'px';
+
+          const ranked = rankWidgetSizes(allowed, g, width, height);
+          for (const [sid] of WIDGET_SIZES) el.classList.toggle(`size-${sid}`, sid === ranked[0].sid);
+
+          if (!snapping) return;
+
+          candSize = null;
+          candSpot = null;
+          for (const c of ranked) {
+            if (usedOther + c.cw * c.ch > totalCap) continue;
+            const ax = dir.includes('w') ? (w.gx ?? 0) + oldCw - c.cw : (w.gx ?? 0);
+            const ay = dir.includes('n') ? (w.gy ?? 0) + oldCh - c.ch : (w.gy ?? 0);
+            const sp = fitsAt(g, taken, ax, ay, c.cw, c.ch) ? { x: ax, y: ay } : nearestSpot(g, taken, ax, ay, c.cw, c.ch);
+            if (sp) { candSize = c.sid; candSpot = sp; break; }
+          }
+          if (candSpot && candSize) {
+            const [cw, ch] = CELLS[candSize];
+            const at = cellPx(g, candSpot);
+            slot.style.width = (cw * g.pitch - g.gap) + 'px';
+            slot.style.height = (ch * g.pitchY - g.gapY) + 'px';
+            slot.style.transform = `translate(${at.x}px, ${at.y}px)`;
+            slot.classList.add('on');
+          } else {
+            slot.classList.remove('on');
+          }
+        };
+
+        const move = (ev) => {
+          if (ev.pointerId !== pid) return;
+          lastX = ev.clientX;
+          lastY = ev.clientY;
+          if (!rzRaf) rzRaf = requestAnimationFrame(paint);
+        };
+        const cleanup = () => {
+          if (rzRaf) { cancelAnimationFrame(rzRaf); rzRaf = 0; }
+          removeEventListener('pointermove', move);
+          removeEventListener('pointerup', up);
+          removeEventListener('pointercancel', cancel);
+          removeEventListener('keydown', key, true);
+          removeEventListener('blur', cancel);
+          document.body.classList.remove('resizing-widget');
+          showZones(false);
+          slot.classList.remove('on');
+          el.classList.remove('w-resizing');
+        };
+        const finish = () => {
+          if (rzRaf) { cancelAnimationFrame(rzRaf); rzRaf = 0; paint(); }
+          const from = el.getBoundingClientRect();
+          cleanup();
+          const vw = innerWidth || 1, vh = innerHeight || 1;
+          if (!snapping) {
+            w.dock = 'free';
+            w.size = rankWidgetSizes(allowed, g, curRect.width, curRect.height)[0].sid;
+            w.pw = Math.round(curRect.width);
+            w.ph = Math.round(curRect.height);
+            w.x = curRect.left / vw;
+            w.y = curRect.top / vh;
+            save();
+            refresh(w);
+          } else if (candSize && candSpot) {
+            delete w.pw;
+            delete w.ph;
+            const at = cellPx(g, candSpot);
+            w.size = candSize;
+            w.gx = candSpot.x;
+            w.gy = candSpot.y;
+            w.dock = 'free';
+            w.x = at.x / vw;
+            w.y = at.y / vh;
+            save();
+            refresh(w);
+          } else {
+            showNoRoom(FULL_TEXT);
+            refresh(w);
+          }
+          const curEl = mounted.get(w.id);
+          if (curEl) settle(curEl, from);
+        };
+        const cancel = () => {
+          const from = el.getBoundingClientRect();
+          cleanup();
+          refresh(w);
+          const curEl = mounted.get(w.id);
+          if (curEl) settle(curEl, from);
+        };
+        const up = (ev) => { if (ev.pointerId === pid) finish(); };
+        const key = (ev) => {
+          if (ev.key !== 'Escape') return;
+          ev.preventDefault(); ev.stopPropagation();
+          cancel();
+        };
+        addEventListener('pointermove', move);
+        addEventListener('pointerup', up);
+        addEventListener('pointercancel', cancel);
+        addEventListener('keydown', key, true);
+        addEventListener('blur', cancel);
+        paint();
+      });
     });
   }
 
